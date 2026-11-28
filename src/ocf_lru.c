@@ -514,6 +514,14 @@ static inline ocf_cache_line_t lru_req_next_cline(struct ocf_request *req,
 
 	if (!_lru_trylock_hash(iter, t_core_id, t_core_line))
 		goto line_unlock_wr;
+
+	/* final only now that the hash bucket is held, as in
+	 * _lru_iter_eviction_lock */
+	if (ocf_cache_line_are_waiters(c, cline)) {
+		_lru_unlock_hash(iter, t_core_id, t_core_line);
+		goto line_unlock_wr;
+	}
+
 	*core_id = t_core_id;
 	*core_line = t_core_line;
 	part = &cache->user_parts[*src_part_id].part;
