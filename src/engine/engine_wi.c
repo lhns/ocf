@@ -155,6 +155,41 @@ static int _ocf_write_wi_core_write(struct ocf_request *req)
 	return 0;
 }
 
+static ocf_req_cb _ocf_write_wi_handler(struct ocf_request *req)
+{
+	return req->wi_second_pass ? ocf_write_wi_update_and_flush_metadata :
+			_ocf_write_wi_core_write;
+}
+
+/* After waiting for the lock, refresh the request info: the line state may
+ * have changed (e.g. it became dirty). If a line was remapped to another core
+ * line meanwhile (eviction of a cline+1 neighbour does not check for lock
+ * waiters), it is no longer ours: drop the locks and look the request up
+ * again rather than failing it. */
+static int _ocf_write_wi_refresh(struct ocf_request *req)
+{
+	int result;
+
+	ocf_hb_req_prot_lock_rd(req);
+	result = ocf_engine_check(req);
+	ocf_hb_req_prot_unlock_rd(req);
+
+	if (result) {
+		OCF_DEBUG_RQ(req, "Remapped while waiting, retry");
+		ocf_req_unlock_wr(ocf_cache_line_concurrency(req->cache), req);
+		return ocf_write_wi(req);
+	}
+
+	req->engine_handler = _ocf_write_wi_handler(req);
+	return req->engine_handler(req);
+}
+
+static void _ocf_write_wi_on_resume(struct ocf_request *req)
+{
+	OCF_DEBUG_RQ(req, "On resume");
+	ocf_queue_push_req_cb(req, _ocf_write_wi_refresh, OCF_QUEUE_PRIO_HIGH);
+}
+
 int ocf_write_wi(struct ocf_request *req)
 {
 	int lock = OCF_LOCK_NOT_ACQUIRED;
@@ -166,9 +201,7 @@ int ocf_write_wi(struct ocf_request *req)
 	ocf_req_get(req);
 
 	/* Set resume handler */
-	req->engine_handler = req->wi_second_pass ?
-			ocf_write_wi_update_and_flush_metadata :
-			_ocf_write_wi_core_write;
+	req->engine_handler = _ocf_write_wi_handler(req);
 
 	ocf_req_hash(req);
 	ocf_hb_req_prot_lock_rd(req); /*- Metadata READ access, No eviction --------*/
@@ -180,7 +213,7 @@ int ocf_write_wi(struct ocf_request *req)
 		/* Some cache line are mapped, lock request for WRITE access */
 		lock = ocf_req_async_lock_wr(
 				ocf_cache_line_concurrency(req->cache),
-				req, ocf_engine_on_resume);
+				req, _ocf_write_wi_on_resume);
 	} else {
 		lock = OCF_LOCK_ACQUIRED;
 	}
