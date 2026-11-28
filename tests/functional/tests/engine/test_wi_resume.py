@@ -111,3 +111,166 @@ def test_wi_after_wb_write_in_lock_queue(pyocf_ctx, dirty_outside):
         check_after_crash(r, i, d1[i], d2[i], older=d0[i])
     check_after_crash(r, 15, y1, None)
     r.finish()
+
+
+# --- WI waiting for a line whose mapping changes under it ---
+
+from ctypes import CDLL, c_int64, c_uint16, c_uint32, c_uint64, c_void_p
+
+from pyocf.ocf import OcfLib
+
+lib = OcfLib.getInstance()
+lib.ocf_core_get_id.restype = c_uint16
+lib.ocf_core_get_id.argtypes = [c_void_p]
+lib.ocf_test_remap_waited_cline.restype = c_int64
+lib.ocf_test_remap_waited_cline.argtypes = [c_void_p, c_uint16, c_uint64, c_uint64]
+lib.ocf_test_cline_core_line.restype = c_int64
+lib.ocf_test_cline_core_line.argtypes = [c_void_p, c_uint32, c_uint16]
+libc = CDLL(None)
+
+CLS_PT, CLS_OFF = 4, 5
+HELD_BLK = 5
+
+
+def log_out(capfd):
+    """OCF log so far; ENV_WARN is a bare printf, flush libc's buffer first"""
+    libc.fflush(None)
+    return capfd.readouterr().out
+
+
+def hold_line0(r):
+    """WT write of block 5 with its core write held: holds line 0's lock"""
+    r.drives[0].hold_write = lambda kind, addr, n: addr // BLK == HELD_BLK
+    th, _, _ = submit_async(r, HELD_BLK, 1, CLS_WT, 100)
+    wait_until(lambda: r.drives[0].held, "H core write not held")
+    return th
+
+
+def release(r, *threads):
+    r.drives[0].hold_write = None
+    r.drives[0].release_writes()
+    for t in threads:
+        t.join(10)
+        assert not t.is_alive()
+
+
+def core_blocks(r, blk, n):
+    return [bytes(r.drives[0].view(b * BLK, BLK)) for b in range(blk, blk + n)]
+
+
+def occupancy(r):
+    return r.cores[0].get_stats()["usage"]["occupancy"]["value"]
+
+
+def wi_rig(ctx):
+    r = Rig(ctx, CacheMode.WT, line_size=CacheLineSize.LINE_64KiB)
+    r.set_class(CLS_WT, CacheMode.WT)
+    r.set_class(CLS_WI, CacheMode.WI)
+    r.set_class(CLS_PT, CacheMode.PT)
+    return r
+
+
+def test_wi_line_remapped_while_waiting(pyocf_ctx, capfd):
+    """
+    WI looks line L up for core line 0 and queues on its lock behind H. While
+    it waits, L is remapped to core line 40 (what eviction of a cline+1
+    neighbour may do: it does not check for lock waiters). Once granted, WI
+    must not fail the request ("Inconsistent request") nor purge L, which is
+    no longer its line: it looks the request up again, finds a miss and only
+    writes the core. The remap is done by a test hook; this checks the WI
+    fallback, not that the race occurs.
+    """
+    r = wi_rig(pyocf_ctx)
+    r.write(0, nblk=2, io_class=CLS_WT)
+    th = hold_line0(r)
+    twi, d2, rwi = submit_async(r, 0, 2, CLS_WI, 102)
+    time.sleep(0.3)  # WI is queued on L's lock
+    assert twi.is_alive()
+
+    core_id = lib.ocf_core_get_id(r.cores[0].handle)
+    line = lib.ocf_test_remap_waited_cline(r.cache.cache_handle, core_id, 0, 40)
+    assert line >= 0, "line 0 not mapped or WI not waiting"
+    release(r, th, twi)
+
+    log = log_out(capfd)
+    assert "Inconsistent request" not in log
+    assert rwi["err"] == 0
+    assert core_blocks(r, 0, 2) == d2
+    assert lib.ocf_test_cline_core_line(r.cache.cache_handle, line, core_id) == 40, \
+        "WI purged a line that is no longer mapped to its core line"
+    r.finish()
+
+
+@pytest.mark.parametrize("second", [CLS_WI, CLS_PT])
+def test_wi_waiter_on_line_emptied_by_wi(pyocf_ctx, capfd, second):
+    """
+    Line 0 has blocks 0-1 and 5 valid. WI1 (blocks 0-5) purges all valid
+    sectors while WI2 (blocks 8-9, WI or PT write) waits for the line: the
+    line must stay mapped for WI2 (it has waiters) and WI2 must not fail.
+    """
+    r = wi_rig(pyocf_ctx)
+    r.write(0, nblk=2, io_class=CLS_WT)
+    th = hold_line0(r)
+    t1, d1, r1 = submit_async(r, 0, 6, CLS_WI, 101)
+    time.sleep(0.3)
+    t2, d2, r2 = submit_async(r, 8, 2, second, 102)
+    time.sleep(0.3)
+    assert t1.is_alive() and t2.is_alive()
+    release(r, th, t1, t2)
+
+    assert "Inconsistent request" not in log_out(capfd)
+    assert r1["err"] == 0 and r2["err"] == 0
+    assert core_blocks(r, 0, 6) == d1
+    assert core_blocks(r, 8, 2) == d2
+    assert occupancy(r) == 0
+    r.finish()
+
+
+def test_wi_waits_behind_discard(pyocf_ctx, capfd):
+    """A WI write queued behind a discard that purges the whole line"""
+    r = wi_rig(pyocf_ctx)
+    r.write(0, nblk=LINE_BLOCKS, io_class=CLS_WT)
+    th = hold_line0(r)
+    res = {}
+
+    def discard():
+        io = r.vols[0].new_io(r.queue, 0, LINE_BLOCKS * BLK, IoDir.WRITE, 0, 0)
+        res["err"] = Sync(io).submit_discard().results["err"]
+
+    td = threading.Thread(target=discard)
+    td.start()
+    time.sleep(0.3)
+    twi, d2, rwi = submit_async(r, 2, 2, CLS_WI, 102)
+    time.sleep(0.3)
+    assert td.is_alive() and twi.is_alive()
+    release(r, th, td, twi)
+
+    assert "Inconsistent request" not in log_out(capfd)
+    assert res["err"] == 0 and rwi["err"] == 0
+    assert core_blocks(r, 2, 2) == d2
+    assert occupancy(r) == 0
+    r.finish()
+
+
+def test_wb_fallback_to_wi_waits(pyocf_ctx, capfd):
+    """
+    A WB write to a disabled class (max size 0) gets a mapping error and
+    falls back to WI, which waits for line 0 (mapped by another class).
+    """
+    r = wi_rig(pyocf_ctx)
+    r.cache.configure_partition(part_id=CLS_OFF, name="off", max_size=0,
+                                priority=1, cache_mode=CacheMode.WB)
+    r.write(0, nblk=2, io_class=CLS_WT)
+    th = hold_line0(r)
+    pt_before = r.cores[0].get_stats()["req"]["wr_pt"]["value"]
+    tw, d2, rw = submit_async(r, 0, 2, CLS_OFF, 102)
+    time.sleep(0.3)
+    assert tw.is_alive()
+    release(r, th, tw)
+
+    assert "Inconsistent request" not in log_out(capfd)
+    assert rw["err"] == 0
+    assert core_blocks(r, 0, 2) == d2
+    assert r.cores[0].get_stats()["req"]["wr_pt"]["value"] == pt_before + 1
+    assert r.dirty_lines() == 0
+    r.finish()
