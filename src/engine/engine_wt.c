@@ -87,7 +87,7 @@ static void _ocf_write_wt_req_complete(struct ocf_request *req)
 		req->complete(req, req->error);
 		/* Dirty sectors hold the only durable copy of the data
 		 * written earlier, so they must not be purged. */
-		ocf_engine_invalidate_keep_dirty(req);
+		ocf_engine_invalidate(req);
 		return;
 	}
 
