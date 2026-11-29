@@ -48,6 +48,9 @@ struct ocf_req_info {
 	uint32_t dirty_any;
 	/*!< Indicates that at least one request is dirty */
 
+	uint32_t dirty_range : 1;
+	/*!< WT: a sector in the request range was dirty at submission */
+
 	uint32_t flush_metadata : 1;
 	/*!< This bit tells if metadata flushing is required */
 
