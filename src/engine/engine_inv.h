@@ -6,6 +6,7 @@
 #ifndef ENGINE_INV_H_
 #define ENGINE_INV_H_
 
+/* Purge the request range from the cache, except for dirty sectors */
 void ocf_engine_invalidate(struct ocf_request *req);
 
 #endif /* ENGINE_INV_H_ */

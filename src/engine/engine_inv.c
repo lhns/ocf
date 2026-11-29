@@ -37,7 +37,7 @@ static int _ocf_invalidate_do(struct ocf_request *req)
 	struct ocf_cache *cache = req->cache;
 
 	ocf_hb_req_prot_lock_wr(req);
-	ocf_purge_map_info(req);
+	ocf_purge_map_info_keep_dirty(req);
 	ocf_hb_req_prot_unlock_wr(req);
 
 	if (ocf_volume_is_atomic(&cache->device->volume) &&
