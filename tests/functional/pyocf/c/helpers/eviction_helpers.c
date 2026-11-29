@@ -116,3 +116,9 @@ uint32_t ocf_test_part_max_size(ocf_cache_t cache, ocf_part_id_t part_id)
 {
 	return ocf_user_part_get_max_size(cache, &cache->user_parts[part_id]);
 }
+
+/* Requests waiting for cache line locks */
+uint32_t ocf_test_cline_lock_waiting(ocf_cache_t cache)
+{
+	return ocf_alock_waitlist_count(ocf_cache_line_concurrency(cache));
+}

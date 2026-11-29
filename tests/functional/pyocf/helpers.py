@@ -73,6 +73,11 @@ def cline_is_hot(cache, line):
     return bool(OcfLib.getInstance().ocf_test_cline_hot(cache, line))
 
 
+def cline_lock_waiting(cache):
+    """Number of requests waiting for cache line locks"""
+    return int(OcfLib.getInstance().ocf_test_cline_lock_waiting(cache))
+
+
 def lookup_cline(cache, core, core_line):
     """Cache line mapping the core line, or -1"""
     return int(OcfLib.getInstance().ocf_test_lookup_cline(cache, core.get_id(), core_line))
@@ -93,6 +98,7 @@ for name, res, args in [
     ("ocf_test_cline_wake_waiters", None, [c_void_p, c_uint32]),
     ("ocf_test_cline_waiters", c_bool, [c_void_p, c_uint32]),
     ("ocf_test_cline_hot", c_bool, [c_void_p, c_uint32]),
+    ("ocf_test_cline_lock_waiting", c_uint32, [c_void_p]),
     ("ocf_test_lookup_cline", c_int64, [c_void_p, c_uint16, c_uint64]),
     ("ocf_test_lru_list_of", c_uint32, [c_uint32]),
     ("ocf_test_part_max_size", c_uint32, [c_void_p, c_uint16]),
