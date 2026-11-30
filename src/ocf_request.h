@@ -60,17 +60,21 @@ struct ocf_req_info {
 	uint32_t cleaning_required : 1;
 	/*!< Eviction failed, need to request cleaning */
 
-	uint32_t cache_error : 1;
-	/*!< Error occurred during I/O on cache device */
-
-	uint32_t core_error : 1;
-	/*!< Error occurred during I/O on core device */
-
 	uint32_t cleaner_cache_line_lock : 1;
 	/*!< Cleaner flag - acquire cache line lock */
 
 	uint32_t internal : 1;
 	/**!< this is an internal request */
+
+	/* Not bit fields: WT sets them from the cache and core completions,
+	 * which can run concurrently, and a bit field store is a
+	 * read-modify-write of the whole word that can lose the other bit. */
+
+	bool cache_error;
+	/*!< Error occurred during I/O on cache device */
+
+	bool core_error;
+	/*!< Error occurred during I/O on core device */
 };
 
 struct ocf_map_info {
