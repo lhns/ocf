@@ -515,8 +515,14 @@ static inline ocf_cache_line_t lru_req_next_cline(struct ocf_request *req,
 	if (!_lru_trylock_hash(iter, t_core_id, t_core_line))
 		goto line_unlock_wr;
 
-	/* Check for waiters only with the hash bucket held: requests queue
-	 * on a line only while holding it */
+	/* Check for waiters only with the hash bucket held. Requests queue
+	 * on a line only while holding its bucket, so none can queue between
+	 * this check and the remap. The cleaner queues with no bucket held,
+	 * but under exclusive metadata access, which excludes eviction (it
+	 * runs under shared access). While the cleaner waits, requests that
+	 * hold or get the lock before it may still invalidate or clean the
+	 * line; _ocf_cleaner_check_map() rechecks the mapping and dirty state
+	 * once the lock is granted. */
 	if (ocf_cache_line_are_waiters(c, cline)) {
 		_lru_unlock_hash(iter, t_core_id, t_core_line);
 		goto line_unlock_wr;
