@@ -75,6 +75,19 @@ class Io(Structure):
     def forward_end(token, error):
         OcfLib.getInstance().ocf_forward_end(token, error)
 
+    @staticmethod
+    def forward_io(volume, token, rw, addr, nbytes, offset):
+        """Forward to another OCF volume (handle) with the caller's token"""
+        OcfLib.getInstance().ocf_forward_io(volume, token, rw, addr, nbytes, offset)
+
+    @staticmethod
+    def forward_flush(volume, token):
+        OcfLib.getInstance().ocf_forward_flush(volume, token)
+
+    @staticmethod
+    def forward_discard(volume, token, addr, nbytes):
+        OcfLib.getInstance().ocf_forward_discard(volume, token, addr, nbytes)
+
     def del_object(self):
         del type(self)._instances_[cast(byref(self), c_void_p).value]
 
@@ -158,6 +171,15 @@ lib = OcfLib.getInstance()
 lib.ocf_forward_get.argtypes = [c_uint64]
 
 lib.ocf_forward_end.argtypes = [c_uint64, c_int]
+
+lib.ocf_forward_io.argtypes = [c_void_p, c_uint64, c_int, c_uint64, c_uint64, c_uint64]
+lib.ocf_forward_io.restype = None
+
+lib.ocf_forward_flush.argtypes = [c_void_p, c_uint64]
+lib.ocf_forward_flush.restype = None
+
+lib.ocf_forward_discard.argtypes = [c_void_p, c_uint64, c_uint64, c_uint64]
+lib.ocf_forward_discard.restype = None
 
 lib.ocf_io_set_cmpl_wrapper.argtypes = [POINTER(Io), c_void_p, c_void_p, Io.END]
 

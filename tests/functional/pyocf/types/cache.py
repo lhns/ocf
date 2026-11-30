@@ -311,6 +311,28 @@ class Cache:
         self.started = True
         self.owner.caches.append(self)
 
+    def set_flush_skip(self, enabled: bool):
+        self.owner.lib.ocf_cache_set_flush_skip(self.cache_handle, enabled)
+
+    def get_flush_skip(self):
+        """Returns (enabled, flushes_forwarded, flushes_skipped)"""
+        enabled = c_bool()
+        forwarded = c_uint64()
+        skipped = c_uint64()
+        self.owner.lib.ocf_cache_get_flush_skip(
+            self.cache_handle, byref(enabled), byref(forwarded), byref(skipped)
+        )
+        return bool(enabled.value), forwarded.value, skipped.value
+
+    def set_fallback_pt_error_threshold(self, threshold):
+        self.write_lock()
+        status = self.owner.lib.ocf_mngt_cache_set_fallback_pt_error_threshold(
+            self.cache_handle, threshold
+        )
+        self.write_unlock()
+        if status:
+            raise OcfError("Error setting fallback pass-through error threshold", status)
+
     def add_io_queue(self, *args, **kwargs):
         q = Queue(self, args, **kwargs)
         self.io_queues += [q]
@@ -1191,6 +1213,12 @@ lib.ocf_stats_collect_part_cache.argtypes = [
     c_void_p,
 ]
 lib.ocf_stats_collect_part_cache.restype = c_int
+lib.ocf_cache_set_flush_skip.argtypes = [c_void_p, c_bool]
+lib.ocf_cache_set_flush_skip.restype = None
+lib.ocf_cache_get_flush_skip.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p]
+lib.ocf_cache_get_flush_skip.restype = None
+lib.ocf_mngt_cache_set_fallback_pt_error_threshold.argtypes = [c_void_p, c_uint32]
+lib.ocf_mngt_cache_set_fallback_pt_error_threshold.restype = c_int
 lib.ocf_cache_get_info.argtypes = [c_void_p, c_void_p]
 lib.ocf_cache_get_info.restype = c_int
 lib.ocf_mngt_cache_cleaning_set_param.argtypes = [
