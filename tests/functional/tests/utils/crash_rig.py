@@ -79,13 +79,16 @@ class VolatileVolume(Volume):
     A flush covers writes completed before it ARRIVED at the drive; writes
     completing while it is in flight stay pending. Held writes are not
     completed and therefore not visible to reads or flushes.
+    A write carrying the fua_flag bit (0: none) is durable when it completes.
     """
+
+    fua_flag = 0
 
     def __init__(self, size_bytes, uuid=None):
         super().__init__(uuid)
         self.size = size_bytes
         self.durable = bytearray(size_bytes)
-        self.pending = []  # (id, op), op: ("w", addr, bytes) | ("z", addr, nbytes)
+        self.pending = []  # (id, op, fua), op: ("w", addr, bytes) | ("z", addr, nbytes)
         self.next_id = 1
         self.trace = []  # drive level events, for failure reports
         self.lock = threading.RLock()
@@ -93,7 +96,7 @@ class VolatileVolume(Volume):
         self.hold_write = None  # predicate (kind, addr, nbytes) -> bool
         self.fail_write = None  # predicate (kind, addr, nbytes) -> bool
         self.hold_flush = False
-        self.held = []  # [(token, op)]
+        self.held = []  # [(token, op, fua)]
         self.held_flushes = []  # [(token, batch, fail)]
         self.fail_flushes = 0
         self.flush_arrived = 0
@@ -119,10 +122,14 @@ class VolatileVolume(Volume):
 
     @classmethod
     def replay(cls, durable, pending, rng):
-        """Content after a power cut in which a random subset of pending survived"""
+        """
+        Content after a power cut in which a random subset of pending survived.
+        FUA writes always survive; replaying in order keeps an older write
+        from landing over a newer FUA one.
+        """
         buf = bytearray(durable)
         for entry in pending:
-            if rng.random() < 0.5:
+            if entry[2] or rng.random() < 0.5:
                 cls.apply(buf, entry[1])
         return buf
 
@@ -151,12 +158,13 @@ class VolatileVolume(Volume):
             Io.forward_end(token, 0)
             return
 
-        self._write_or_hold(token, ("w", addr, string_at(data, nbytes)))
+        fua = bool(self.fua_flag & lib.ocf_forward_get_flags(token))
+        self._write_or_hold(token, ("w", addr, string_at(data, nbytes)), fua)
 
     def do_forward_discard(self, token, addr, nbytes):
         self._write_or_hold(token, ("z", addr, nbytes))
 
-    def _write_or_hold(self, token, op):
+    def _write_or_hold(self, token, op, fua=False):
         kind, addr, arg = op
         nbytes = len(arg) if kind == "w" else arg
         if self.fail_write and self.fail_write(kind, addr, nbytes):
@@ -164,13 +172,15 @@ class VolatileVolume(Volume):
             return
         with self.lock:
             if self.hold_write and self.hold_write(kind, addr, nbytes):
-                self.held.append((token, op))
+                self.held.append((token, op, fua))
                 return
-        self._complete_write(token, op)
+        self._complete_write(token, op, fua)
 
-    def _complete_write(self, token, op):
+    def _complete_write(self, token, op, fua=False):
         with self.lock:
-            self.pending.append((self.next_id, op))
+            self.pending.append((self.next_id, op, fua))
+            if fua:  # also stays pending, so a later flush keeps the write order
+                self.apply(self.durable, op)
             self.trace.append("drive: write id %d %s addr %d completed"
                               % (self.next_id, op[0], op[1]))
             self.next_id += 1
@@ -183,10 +193,10 @@ class VolatileVolume(Volume):
             with self.lock:
                 if not self.held or count == 0:
                     return
-                token, op = self.held.pop(0)
+                token, op, fua = self.held.pop(0)
                 if count is not None:
                     count -= 1
-            self._complete_write(token, op)
+            self._complete_write(token, op, fua)
 
     def do_forward_flush(self, token):
         with self.lock:
@@ -222,11 +232,27 @@ class VolatileVolume(Volume):
                     count -= 1
             self._complete_flush(token, batch, fail)
 
+    def make_durable(self):
+        """As if a flush completed now"""
+        with self.lock:
+            for entry in self.pending:
+                self.apply(self.durable, entry[1])
+            self.pending = []
+
     def release_all(self):
         self.hold_write = None
         self.hold_flush = False
         self.release_writes()
         self.release_flushes()
+
+
+class VolatileCache(VolatileVolume):
+    """Cache device with a volatile write cache"""
+
+    def snapshot(self):
+        """Content after a power cut now"""
+        with self.lock:
+            return bytes(self.durable)
 
 
 class GuardedRam(RamVolume):
@@ -279,18 +305,23 @@ class Rig:
 
     CACHE_SIZE = Size.from_MiB(40)
     CORE_BLOCKS = 1024
+    cache_dev_type = GuardedRam  # or VolatileCache
+    fua_flag = 0  # I/O flag bit the volatile devices treat as FUA
     n = 0
 
     def __init__(self, ctx, mode=CacheMode.WB, ncores=1, cls1=None,
                  line_size=CacheLineSize.DEFAULT):
         Rig.n += 1
         self.ctx = ctx
-        for t in (VolatileVolume, GuardedRam):
+        for t in (VolatileVolume, self.cache_dev_type):
             if t not in ctx.ocf_volume_type:
                 ctx.register_volume_type(t)
-        self.cache_ram = GuardedRam(self.CACHE_SIZE)
+        self.cache_ram = self.cache_dev_type(self.CACHE_SIZE)
+        self.cache_ram.fua_flag = self.fua_flag
         self.uuids = ["rig-%d-%d" % (Rig.n, i) for i in range(ncores)]
         self.drives = [VolatileVolume(self.CORE_BLOCKS * BLK, uuid=u) for u in self.uuids]
+        for d in self.drives:
+            d.fua_flag = self.fua_flag
         self.cache = Cache.start_on_device(self.cache_ram, cache_mode=mode,
                                            cache_line_size=line_size)
         self.cache.set_cleaning_policy(CleaningPolicy.NOP)
@@ -312,12 +343,13 @@ class Rig:
         self.cache.configure_partition(part_id=cid, name="class%d" % cid, max_size=100,
                                        priority=1, cache_mode=mode)
 
-    def write(self, blk, nblk=1, core=0, io_class=0):
+    def write(self, blk, nblk=1, core=0, io_class=0, flags=0):
         """Returns the content written: one block, or a list for nblk > 1"""
         self.seq += 1
         vals = [pattern(self.seq, b) for b in range(blk, blk + nblk)]
         data = Data.from_bytes(b"".join(vals))
-        io = self.vols[core].new_io(self.queue, blk * BLK, nblk * BLK, IoDir.WRITE, io_class, 0)
+        io = self.vols[core].new_io(self.queue, blk * BLK, nblk * BLK, IoDir.WRITE, io_class,
+                                    flags)
         io.set_data(data)
         self.last_err = Sync(io).submit().results["err"]
         return vals[0] if nblk == 1 else vals
@@ -372,6 +404,7 @@ class Rig:
         self.drives = [VolatileVolume(self.CORE_BLOCKS * BLK, uuid=u) for u in self.uuids]
         for d, b in zip(self.drives, durables):
             d.durable = bytearray(b)
+            d.fua_flag = self.fua_flag
         self.cache = Cache.load_from_device(ram)
         self.queue = self.cache.get_default_queue()
         self.vols = []
