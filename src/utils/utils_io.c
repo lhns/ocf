@@ -112,6 +112,9 @@ void ocf_submit_cache_write_zeros(ocf_cache_t cache, uint64_t addr,
 		return;
 	}
 
+	ocf_req_forward_cache_init(req, ocf_submit_cache_end);
+	req->priv = context;
+
 	ocf_req_forward_cache_get(req);
 	while (length) {
 		bytes = OCF_MIN(length, max_length);
