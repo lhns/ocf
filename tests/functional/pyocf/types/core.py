@@ -196,10 +196,15 @@ class Core:
     def reset_stats(self):
         lib.ocf_core_stats_initialize(self.handle)
 
+    def get_id(self):
+        return lib.ocf_core_get_id(self.handle)
+
 
 lib = OcfLib.getInstance()
 lib.ocf_core_get_uuid_wrapper.restype = POINTER(Uuid)
 lib.ocf_core_get_uuid_wrapper.argtypes = [c_void_p]
+lib.ocf_core_get_id.argtypes = [c_void_p]
+lib.ocf_core_get_id.restype = c_uint16
 lib.ocf_core_get_volume.argtypes = [c_void_p]
 lib.ocf_core_get_volume.restype = c_void_p
 lib.ocf_core_get_front_volume.argtypes = [c_void_p]
