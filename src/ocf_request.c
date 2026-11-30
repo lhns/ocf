@@ -464,7 +464,7 @@ void ocf_req_forward_volume_init(struct ocf_request *req,
 	/* For forward_volume we reuse cache_* fields. This kind of forward
 	   operation should never happen together with forward_cache.
 	*/
-	req->cache_error = 0;
+	env_atomic_set(&req->cache_error, 0);
 	req->cache_forward_end = callback;
 }
 
@@ -506,7 +506,7 @@ void ocf_req_forward_volume_io_simple(struct ocf_request *req,
 void ocf_req_forward_cache_init(struct ocf_request *req,
 		ocf_req_end_t callback)
 {
-	req->cache_error = 0;
+	env_atomic_set(&req->cache_error, 0);
 	req->cache_forward_end = callback;
 }
 
@@ -562,7 +562,7 @@ void ocf_req_forward_cache_metadata(struct ocf_request *req, int dir,
 void ocf_req_forward_core_init(struct ocf_request *req,
 		ocf_req_end_t callback)
 {
-	req->core_error = 0;
+	env_atomic_set(&req->core_error, 0);
 	req->core_forward_end = callback;
 }
 
@@ -705,11 +705,16 @@ void ocf_forward_end(ocf_forward_token_t token, int error)
 {
 	struct ocf_request *req = ocf_req_forward_token_to_req(token);
 
+	/* Ends of one forward can run concurrently (e.g. one bio per part),
+	 * so keep the first error atomically; a success must not overwrite
+	 * it. The *_remaining decrement orders it before the last end. */
 	if (token & 1) {
-		req->cache_error = req->cache_error ?: error;
+		if (error)
+			env_atomic_cmpxchg(&req->cache_error, 0, error);
 		ocf_req_forward_cache_put(req);
 	} else {
-		req->core_error = req->core_error ?: error;
+		if (error)
+			env_atomic_cmpxchg(&req->core_error, 0, error);
 
 		/* Before the upper request can complete, so that a flush
 		 * issued after that completion sees the write */
@@ -721,11 +726,12 @@ void ocf_forward_end(ocf_forward_token_t token, int error)
 		if (env_atomic_dec_return(&req->core_remaining) == 0) {
 			if (req->flush_skip_track) {
 				req->flush_skip_track = false;
-				if (!req->core_error)
+				if (!env_atomic_read(&req->core_error))
 					ocf_core_flush_skip_flushed(req->core,
 							req->flush_skip_gen);
 			}
-			req->core_forward_end(req, req->core_error);
+			req->core_forward_end(req,
+					env_atomic_read(&req->core_error));
 		}
 	}
 }

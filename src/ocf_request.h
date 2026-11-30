@@ -246,10 +246,10 @@ struct ocf_request {
 	int error;
 	/*!< This filed indicates an error for OCF request */
 
-	int cache_error;
+	env_atomic cache_error;
 	/*!< Indicator of forward IO cache device error */
 
-	int core_error;
+	env_atomic core_error;
 	/*!< Indicator of forward IO core device error */
 
 	ocf_part_id_t part_id;
@@ -580,7 +580,8 @@ static inline void ocf_req_forward_cache_get(struct ocf_request *req)
 static inline void ocf_req_forward_cache_put(struct ocf_request *req)
 {
 	if (env_atomic_dec_return(&req->cache_remaining) == 0)
-		req->cache_forward_end(req, req->cache_error);
+		req->cache_forward_end(req,
+				env_atomic_read(&req->cache_error));
 }
 
 static inline void ocf_req_forward_core_get(struct ocf_request *req)
@@ -591,7 +592,8 @@ static inline void ocf_req_forward_core_get(struct ocf_request *req)
 static inline void ocf_req_forward_core_put(struct ocf_request *req)
 {
 	if (env_atomic_dec_return(&req->core_remaining) == 0)
-		req->core_forward_end(req, req->core_error);
+		req->core_forward_end(req,
+				env_atomic_read(&req->core_error));
 }
 
 static inline ocf_forward_token_t ocf_req_to_cache_forward_token(struct ocf_request *req)

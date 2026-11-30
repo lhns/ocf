@@ -61,7 +61,7 @@ MUTANTS = {
     # a failed core flush still advances flushed
     "flushed_on_failure": [
         ("ocf_request.c",
-         "if (!req->core_error)\n" + 5 * T + "ocf_core_flush_skip_flushed",
+         "if (!env_atomic_read(&req->core_error))\n" + 5 * T + "ocf_core_flush_skip_flushed",
          "if (1)\n" + 5 * T + "ocf_core_flush_skip_flushed"),
     ],
     # flushed advances on the first successful end of a forward that ends
