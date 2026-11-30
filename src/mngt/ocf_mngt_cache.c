@@ -1815,6 +1815,8 @@ static void _ocf_mngt_attach_update_cores_atomic(ocf_pipeline_t pipeline,
 
 		core->conf_meta->seq_no = core_sequence_no;
 	}
+
+	ocf_pipeline_next(pipeline);
 }
 
 static void _ocf_mngt_init_cleaner(ocf_pipeline_t pipeline,

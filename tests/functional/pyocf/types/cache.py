@@ -679,6 +679,7 @@ class Cache:
         cache_line_size=None,
         open_cores=False,
         disable_cleaner=False,
+        discard_on_start=False,
     ):
         self.device = device
 
@@ -689,7 +690,7 @@ class Cache:
             _cache_line_size=cache_line_size if cache_line_size else self.cache_line_size,
             _open_cores=open_cores,
             _force=force,
-            _discard_on_start=False,
+            _discard_on_start=discard_on_start,
             _disable_cleaner=disable_cleaner,
         )
 
