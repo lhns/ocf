@@ -93,6 +93,8 @@ def attach_atomic(discard_on_start):
 
     cache.stop()
     ctx.exit()
+    # Skip interpreter shutdown: a leak report from a preloaded libasan would fail it
+    os._exit(0)
 
 
 @pytest.mark.parametrize("discard_on_start", [False, True])
