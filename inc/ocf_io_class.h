@@ -27,6 +27,10 @@ struct ocf_io_class_info {
 	int16_t priority;
 		/*!< IO class priority */
 
+	uint8_t read_promotion;
+		/*!< ocf_read_promotion_t. Sits in what was padding, so the
+		 * struct (and the CAS ioctls embedding it) keep their size */
+
 	uint32_t curr_size;
 		/*!< Current size of the IO class - number of cache lines which
 		 * were assigned into this IO class

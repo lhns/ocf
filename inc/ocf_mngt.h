@@ -1033,6 +1033,11 @@ struct ocf_mngt_io_class_config {
 	 * @brief IO class eviction priority
 	 */
 	int16_t prio;
+
+	/**
+	 * @brief IO class read promotion (ocf_read_promotion_t), 0 = always
+	 */
+	uint8_t read_promotion;
 };
 
 struct ocf_mngt_io_classes_config {

@@ -9,6 +9,13 @@
 #include "engine/cache_engine.h"
 #include "utils/utils_user_part.h"
 
+/* ocf_io_class_info is embedded in the CAS ioctl structs, whose size is part
+ * of the ioctl number: read_promotion must stay in the old padding. */
+_Static_assert(sizeof(struct ocf_io_class_info) == OCF_IO_CLASS_NAME_MAX + 24,
+		"ocf_io_class_info size changed");
+_Static_assert(__builtin_offsetof(struct ocf_io_class_info, curr_size) ==
+		OCF_IO_CLASS_NAME_MAX + 8, "ocf_io_class_info layout changed");
+
 int ocf_cache_io_class_get_info(ocf_cache_t cache, uint32_t io_class,
 		struct ocf_io_class_info *info)
 {
@@ -48,6 +55,7 @@ int ocf_cache_io_class_get_info(ocf_cache_t cache, uint32_t io_class,
 	info->cleaning_policy_type = cache->cleaner.policy;
 
 	info->cache_mode = cache->user_parts[part_id].config->cache_mode;
+	info->read_promotion = cache->user_parts[part_id].config->read_promotion;
 
 	return 0;
 }
