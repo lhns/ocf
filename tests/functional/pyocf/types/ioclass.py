@@ -12,6 +12,7 @@ class IoClassInfo(Structure):
         ("_name", c_char * MAX_IO_CLASS_NAME_SIZE),
         ("_cache_mode", c_int),
         ("_priority", c_int16),
+        ("_read_promotion", c_uint8),
         ("_curr_size", c_uint32),
         ("_min_size", c_uint32),
         ("_max_size", c_uint32),
@@ -26,6 +27,7 @@ class IoClassConfig(Structure):
         ("_name", c_char_p),
         ("_cache_mode", c_int),
         ("_priority", c_uint16),
+        ("_read_promotion", c_uint8),
     ]
 
 

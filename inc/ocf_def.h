@@ -275,6 +275,26 @@ typedef enum {
 } ocf_promotion_t;
 
 /**
+ * Per-IO-class read promotion. Applies to reads only; writes always follow
+ * the cache-wide promotion policy. Stored in one byte of the IO class
+ * config, 0 is the default, so configs written without it read as always.
+ */
+typedef enum {
+	ocf_read_promotion_always = 0,
+		/*!< Reads promote as the cache-wide promotion policy decides */
+
+	ocf_read_promotion_never,
+		/*!< A read that is not a full hit and touches no dirty line is
+		 * served pass-through: no mapping, no line write lock, no
+		 * backfill */
+
+	ocf_read_promotion_max,
+		/*!< Stopper of enumerator */
+
+	ocf_read_promotion_default = ocf_read_promotion_always,
+} ocf_read_promotion_t;
+
+/**
  * OCF supported Write-Back cleaning policies type
  */
 typedef enum {

@@ -72,6 +72,8 @@ int ocf_mngt_add_partition_to_cache(struct ocf_cache *cache,
 	cache->user_parts[part_id].config->max_size = max_size;
 	cache->user_parts[part_id].config->priority = priority;
 	cache->user_parts[part_id].config->cache_mode = ocf_cache_mode_max;
+	cache->user_parts[part_id].config->read_promotion =
+			ocf_read_promotion_default;
 
 	ocf_user_part_set_valid(cache, part_id, valid);
 	ocf_lst_add(&cache->user_part_list, part_id);
@@ -117,6 +119,7 @@ static int _ocf_mngt_io_class_configure(ocf_cache_t cache,
 	const char *name = cfg->name;
 	int16_t prio = cfg->prio;
 	ocf_cache_mode_t cache_mode = cfg->cache_mode;
+	uint8_t read_promotion = cfg->read_promotion;
 	uint32_t min = 0;
 	uint32_t max = cfg->max_size;
 
@@ -153,6 +156,7 @@ static int _ocf_mngt_io_class_configure(ocf_cache_t cache,
 		}
 		ocf_user_part_set_prio(cache, dest_part, prio);
 		dest_part->config->cache_mode = cache_mode;
+		dest_part->config->read_promotion = read_promotion;
 
 		ocf_cache_log(cache, log_info,
 				"Updating unclassified IO class, id: %u, name :'%s',"
@@ -192,6 +196,7 @@ static int _ocf_mngt_io_class_configure(ocf_cache_t cache,
 
 	ocf_user_part_set_prio(cache, dest_part, prio);
 	dest_part->config->cache_mode = cache_mode;
+	dest_part->config->read_promotion = read_promotion;
 
 	return result;
 }
@@ -250,6 +255,12 @@ static int _ocf_mngt_io_class_validate_cfg(ocf_cache_t cache,
 
 	if (cfg->cache_mode < ocf_cache_mode_none ||
 			cfg->cache_mode > ocf_cache_mode_max) {
+		return -OCF_ERR_INVAL;
+	}
+
+	if (cfg->read_promotion >= ocf_read_promotion_max) {
+		ocf_cache_log(cache, log_info,
+			"Invalid value of the partition read promotion\n");
 		return -OCF_ERR_INVAL;
 	}
 

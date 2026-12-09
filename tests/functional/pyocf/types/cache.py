@@ -184,6 +184,12 @@ class PromotionPolicy(IntEnum):
     NHIT = 1
     DEFAULT = ALWAYS
 
+
+class ReadPromotion(IntEnum):
+    ALWAYS = 0
+    NEVER = 1
+    DEFAULT = ALWAYS
+
     def __str__(self):
         return self.name
 
@@ -511,6 +517,7 @@ class Cache:
             "_name": ioclass_info._name.decode("ascii"),
             "_cache_mode": ioclass_info._cache_mode,
             "_priority": int(ioclass_info._priority),
+            "_read_promotion": int(ioclass_info._read_promotion),
             "_curr_size": (ioclass_info._curr_size),
             "_min_size": int(ioclass_info._min_size),
             "_max_size": int(ioclass_info._max_size),
@@ -546,6 +553,7 @@ class Cache:
         max_size: int,
         priority: int,
         cache_mode=CACHE_MODE_NONE,
+        read_promotion=ReadPromotion.DEFAULT,
     ):
         ioclasses_info = IoClassesInfo()
 
@@ -564,12 +572,14 @@ class Cache:
             )
             ioclasses_info._config[i]._priority = ioclass_info._priority
             ioclasses_info._config[i]._cache_mode = ioclass_info._cache_mode
+            ioclasses_info._config[i]._read_promotion = ioclass_info._read_promotion
             ioclasses_info._config[i]._max_size = ioclass_info._max_size
 
         self.read_unlock()
 
         ioclasses_info._config[part_id]._name = name.encode("utf-8")
         ioclasses_info._config[part_id]._cache_mode = int(cache_mode)
+        ioclasses_info._config[part_id]._read_promotion = int(read_promotion)
         ioclasses_info._config[part_id]._priority = priority
         ioclasses_info._config[part_id]._max_size = max_size
 

@@ -135,6 +135,12 @@ static inline ocf_cache_mode_t ocf_user_part_get_cache_mode(ocf_cache_t cache,
 	return ocf_cache_mode_none;
 }
 
+static inline bool ocf_user_part_read_promote_never(
+		struct ocf_user_part *user_part)
+{
+	return user_part->config->read_promotion == ocf_read_promotion_never;
+}
+
 static inline bool ocf_user_part_is_prio_valid(int64_t prio)
 {
 	switch (prio) {

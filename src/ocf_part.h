@@ -28,9 +28,19 @@ struct ocf_user_part_config {
 			* and means that can evict from this partition
 			*/
 	} flags;
+	uint8_t read_promotion;
+		/*!< ocf_read_promotion_t, in the former padding byte after
+		 * flags: the part config segment keeps its layout, and metadata
+		 * saved by older builds (zeroed pool) reads as always */
 	int16_t priority;
 	ocf_cache_mode_t cache_mode;
 };
+
+/* The on-disk part config must not change size or move fields. */
+_Static_assert(sizeof(struct ocf_user_part_config) ==
+		OCF_IO_CLASS_NAME_MAX + 16, "part config layout changed");
+_Static_assert(__builtin_offsetof(struct ocf_user_part_config, priority) ==
+		OCF_IO_CLASS_NAME_MAX + 10, "part config layout changed");
 
 struct ocf_part_runtime {
 	env_atomic curr_size;
