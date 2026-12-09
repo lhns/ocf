@@ -128,10 +128,12 @@ def test_never_partial_hit_on_written_line(pyocf_ctx):
     assert req(cache)["rd_pt"]["value"] == 2
 
 
-def test_never_wb_dirty_partial_hit_is_safe(pyocf_ctx):
-    """On a wb class, a read touching dirty data keeps the normal path: it returns the
-    dirty data and does not clean it to the core."""
-    cache, cache_device, core_device, vol, queue = setup(CacheMode.WB, ReadPromotion.NEVER)
+@pytest.mark.parametrize("read_promotion", ReadPromotion)
+def test_wb_dirty_partial_hit(pyocf_ctx, read_promotion):
+    """On a wb class, a partial-hit read touching dirty data keeps today's path under
+    both settings (the read engine cleans the dirty line first, then reads): same data,
+    same core writes, not counted as pass-through."""
+    cache, cache_device, core_device, vol, queue = setup(CacheMode.WB, read_promotion)
     CL = cache.cache_line_size
     fill(core_device, queue, 0, 2 * CL, b"A")
     write(vol, queue, 0, CL // 2, b"B")
@@ -141,14 +143,16 @@ def test_never_wb_dirty_partial_hit_is_safe(pyocf_ctx):
     data = read_bytes(vol, queue, 0, CL)
     assert data[: CL // 2] == b"B" * (CL // 2)
     assert data[CL // 2 :] == b"A" * (CL // 2)
-    assert core_device.get_stats()[IoDir.WRITE] == 0
+    assert core_device.get_stats()[IoDir.WRITE] == 1  # the clean of the dirty half
     assert req(cache)["rd_pt"]["value"] == 0
 
-    # a clean cold line of the same wb class still goes pass-through
+    # a clean cold line of the same wb class goes pass-through only under never
     cache_device.reset_stats()
+    core_device.reset_stats()
     assert read_bytes(vol, queue, CL, 8192) == b"A" * 8192
-    assert cache_device.get_stats()[IoDir.WRITE] == 0
-    assert req(cache)["rd_pt"]["value"] == 1
+    never = read_promotion == ReadPromotion.NEVER
+    assert (cache_device.get_stats()[IoDir.WRITE] == 0) == never
+    assert req(cache)["rd_pt"]["value"] == (1 if never else 0)
     assert core_device.get_stats()[IoDir.WRITE] == 0
 
 

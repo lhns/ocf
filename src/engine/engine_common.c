@@ -493,9 +493,9 @@ int ocf_engine_prepare_clines(struct ocf_request *req)
 	/* IO class with read promotion "never": a read that is not a full hit
 	 * goes pass-through (the caller's mapping-error path), whether its
 	 * lines are mapped or not, so it neither maps nor takes the line write
-	 * lock nor backfills. Reads touching a dirty line keep the normal path:
-	 * pass-through would have to clean them first. Writes are not
-	 * affected. */
+	 * lock nor backfills. Reads touching a dirty line keep today's path,
+	 * which cleans the line under its write lock before reading. Writes
+	 * are not affected. */
 	if (req->rw == OCF_READ && !ocf_engine_is_hit(req) &&
 			!req->info.dirty_any &&
 			ocf_user_part_read_promote_never(user_part)) {
