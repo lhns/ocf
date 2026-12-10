@@ -57,7 +57,10 @@ static void _ocf_read_generic_miss_complete(struct ocf_request *req, int error)
 		req->cp_data = NULL;
 
 		/* Invalidate metadata */
-		ocf_engine_invalidate(req);
+		if (req->shared_miss)
+			ocf_engine_shared_miss_invalidate(req);
+		else
+			ocf_engine_invalidate(req);
 
 		return;
 	}
@@ -105,9 +108,39 @@ err_alloc:
 	ocf_engine_forward_core_io_req(req, _ocf_read_generic_miss_complete);
 }
 
+/*
+ * A shared read miss whose refresh no longer fits the shared-miss lock:
+ * - a write made one of its lines dirty. The dirty line must be cleaned before
+ *   the miss, under the exclusive lock (not pt: ocf_read_pt_do() would clean
+ *   under the shared lock);
+ * - it became a full hit (another miss or a write filled it while it waited).
+ *   A hit must not read the cache under the shared-miss class: other holders'
+ *   backfills may be rewriting those sectors;
+ * - a line needs a partition move, which takes the exclusive lock.
+ * Release and start the read over: the new lookup locks as the request now
+ * needs, and maps again any line the release unmapped.
+ */
+static void _ocf_read_generic_restart(struct ocf_request *req)
+{
+	env_atomic64_inc(&req->cache->shared_read_miss.restarted);
+
+	ocf_engine_shared_miss_release(req, OCF_SHARED_MISS_RESTART);
+	req->shared_miss = false;
+
+	ocf_req_clear(req);
+	ocf_queue_push_req_cb(req, ocf_read_generic, OCF_QUEUE_PRIO_HIGH);
+}
+
 static int _ocf_read_generic_do(struct ocf_request *req)
 {
-	if (ocf_engine_is_miss(req) && req->alock_rw == OCF_READ) {
+	if (req->shared_miss && (ocf_engine_is_hit(req) ||
+			req->info.dirty_any || ocf_engine_needs_repart(req))) {
+		_ocf_read_generic_restart(req);
+		return 0;
+	}
+
+	if (ocf_engine_is_miss(req) && req->alock_rw == OCF_READ &&
+			!req->shared_miss) {
 		/* Miss can be handled only on write locks.
 		 * Need to switch to PT
 		 */

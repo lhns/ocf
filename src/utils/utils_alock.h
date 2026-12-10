@@ -16,6 +16,13 @@
  */
 #define OCF_LOCK_NOT_ACQUIRED		1
 
+/**
+ * @brief Lock mode next to OCF_READ and OCF_WRITE: a shared read-miss holder.
+ * Shares an entry with other such holders, not with OCF_READ holders; unlocks
+ * as a reader.
+ */
+#define OCF_ALOCK_RD_MISS		2
+
 struct ocf_alock;
 
 /* async request cacheline lock acquisition callback */
@@ -49,7 +56,16 @@ bool ocf_alock_trylock_entry_wr(struct ocf_alock *alock,
 void ocf_alock_unlock_one_wr(struct ocf_alock *alock,
 		const ocf_cache_line_t entry_idx);
 
+void ocf_alock_downgrade_one_wr_to_rd_miss(struct ocf_alock *alock,
+		const ocf_cache_line_t entry);
+
+bool ocf_alock_is_sole_rd_miss(struct ocf_alock *alock,
+		const ocf_cache_line_t entry);
+
 int ocf_alock_lock_rd(struct ocf_alock *alock,
+		struct ocf_request *req, ocf_req_async_lock_cb cmpl);
+
+int ocf_alock_lock_rd_miss(struct ocf_alock *alock,
 		struct ocf_request *req, ocf_req_async_lock_cb cmpl);
 
 int ocf_alock_lock_wr(struct ocf_alock *alock,
@@ -100,13 +116,16 @@ bool ocf_alock_lock_one_wr(struct ocf_alock *alock,
 		void *req, uint32_t idx);
 
 bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
-		const ocf_cache_line_t entry, ocf_req_async_lock_cb cmpl,
-		void *req, uint32_t idx);
+		const ocf_cache_line_t entry, int mode,
+		ocf_req_async_lock_cb cmpl, void *req, uint32_t idx);
 
 void ocf_alock_waitlist_remove_entry(struct ocf_alock *alock,
 	struct ocf_request *req, ocf_cache_line_t entry, int i, int rw);
 
 bool ocf_alock_trylock_entry_rd_idle(struct ocf_alock *alock,
+		ocf_cache_line_t entry);
+
+bool ocf_alock_trylock_entry_rd_miss_idle(struct ocf_alock *alock,
 		ocf_cache_line_t entry);
 
 #endif

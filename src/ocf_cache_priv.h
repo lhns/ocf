@@ -116,6 +116,19 @@ struct ocf_cache {
 	env_atomic64 flushes_forwarded;
 	env_atomic64 flushes_skipped;
 
+	/* Shared read-miss line lock, see ocf_engine_shared_read_miss(). RAM
+	 * only: off after every start/load unless the adapter sets it. */
+	env_atomic shared_read_miss_lock;
+	/* Bumped by every failed backfill cache write; a shared read miss
+	 * does not set valid bits if it moved since its own backfill submit */
+	env_atomic backfill_err_gen;
+	struct ocf_shared_read_miss_stats {
+		env_atomic64 locked;
+		env_atomic64 restarted;
+		env_atomic64 gen_skipped;
+		env_atomic64 unmapped;
+	} shared_read_miss;
+
 	env_atomic attach_pt;
 
 	struct ocf_cleaner cleaner;
