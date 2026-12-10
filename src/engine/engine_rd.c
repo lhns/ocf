@@ -58,7 +58,7 @@ static void _ocf_read_generic_miss_complete(struct ocf_request *req, int error)
 
 		/* Invalidate metadata */
 		if (req->shared_miss)
-			ocf_engine_shared_miss_invalidate(req);
+			ocf_engine_shared_miss_invalidate(req, true);
 		else
 			ocf_engine_invalidate(req);
 

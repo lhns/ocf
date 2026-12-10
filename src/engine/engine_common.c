@@ -437,13 +437,15 @@ static void ocf_engine_remap(struct ocf_request *req)
  * sectors (partial hit, overlapping misses), and if that cache write fails
  * after changing them, a hit must not have read them. Dirty lines must be
  * cleaned first, which stays under the exclusive lock. pt classes never get
- * here (ocf_read_pt).
+ * here (ocf_read_pt). Not on atomic cache volumes: the shared exits do not
+ * flush metadata as ocf_engine_invalidate() does there.
  */
 static bool ocf_engine_shared_read_miss(struct ocf_request *req)
 {
 	return req->rw == OCF_READ && !ocf_engine_is_hit(req) &&
 		!req->info.dirty_any && !ocf_engine_needs_repart(req) &&
-		env_atomic_read(&req->cache->shared_read_miss_lock);
+		env_atomic_read(&req->cache->shared_read_miss_lock) &&
+		!ocf_volume_is_atomic(&req->cache->device->volume);
 }
 
 /* Lines mapped by this request come write locked from eviction or the free
@@ -460,6 +462,42 @@ static void ocf_engine_downgrade_remapped(struct ocf_request *req)
 					req->map[i].coll_idx);
 		}
 	}
+}
+
+/*
+ * The shared-miss lock could not be taken (waiter allocation failed). Lines
+ * this request mapped are held from eviction and were downgraded: unmap them,
+ * as ocf_engine_map_hndl_error() does for a failed mapping, and release them,
+ * so the request can go pass-through with nothing held. Caller holds the hash
+ * bucket write lock (only the mapping path has LOOKUP_REMAPPED lines); nobody
+ * else can look these lines up, so none has waiters.
+ */
+static void ocf_engine_shared_miss_lock_error(struct ocf_request *req)
+{
+	struct ocf_cache *cache = req->cache;
+	struct ocf_alock *c = ocf_cache_line_concurrency(cache);
+	ocf_cache_line_t line;
+	uint32_t i;
+
+	for (i = 0; i < req->core_line_count; i++) {
+		if (req->map[i].status != LOOKUP_REMAPPED)
+			continue;
+
+		line = req->map[i].coll_idx;
+		req->map[i].status = LOOKUP_MISS;
+
+		ocf_metadata_start_collision_shared_access(cache, line);
+		set_cache_line_invalid_no_flush(cache, 0,
+				ocf_line_end_block(cache), line);
+		ocf_metadata_end_collision_shared_access(cache, line);
+
+		if (ocf_alock_is_index_locked(c, req, i)) {
+			ocf_alock_unlock_one_rd(c, line);
+			ocf_alock_mark_index_locked(c, req, i, false);
+		}
+	}
+
+	req->shared_miss = false;
 }
 
 /* Clear the valid bits of the request's range, as ocf_engine_invalidate()
@@ -520,10 +558,10 @@ static void ocf_engine_shared_miss_set_valid(struct ocf_request *req)
  * skipped backfill, a restart) is unmapped by its last holder: eviction counts
  * every mapped line as cached. That decision and the unlock of lines nobody
  * waits for happen under the hash bucket write lock, so no one can look a line
- * up and join it in between. A line with waiters only changes hands (a writer
- * or a plain reader waits at the head; no one joins past a waiter), so it is
- * unlocked after the bucket lock is dropped: granting a waiter may run its
- * handler synchronously.
+ * up and join it in between. A line with waiters only changes hands (no one
+ * joins past a waiter, so the waiter at the head is granted when the holders
+ * are gone), so it is unlocked after the bucket lock is dropped: granting a
+ * waiter may run its handler synchronously.
  */
 void ocf_engine_shared_miss_release(struct ocf_request *req,
 		enum ocf_shared_miss_exit exit)
@@ -588,10 +626,27 @@ static int _ocf_engine_shared_miss_invalidate_do(struct ocf_request *req)
 	return 0;
 }
 
-/* Error path of a shared read miss, in place of ocf_engine_invalidate() */
-void ocf_engine_shared_miss_invalidate(struct ocf_request *req)
+static int _ocf_engine_shared_miss_abort_do(struct ocf_request *req)
 {
-	ocf_queue_push_req_cb(req, _ocf_engine_shared_miss_invalidate_do,
+	ocf_engine_shared_miss_release(req, OCF_SHARED_MISS_RESTART);
+
+	ocf_req_put(req);
+
+	return 0;
+}
+
+/*
+ * Error path of a shared read miss, in place of ocf_engine_invalidate().
+ * @written: a cache write may have been issued (backfill error) or the core
+ * read failed: purge the range. Otherwise nothing reached the cache (no
+ * backfill buffer), so valid bits stay as they are; a purge would only drop
+ * sectors other holders backfilled.
+ */
+void ocf_engine_shared_miss_invalidate(struct ocf_request *req, bool written)
+{
+	ocf_queue_push_req_cb(req, written ?
+			_ocf_engine_shared_miss_invalidate_do :
+			_ocf_engine_shared_miss_abort_do,
 			OCF_QUEUE_ALLOW_SYNC | OCF_QUEUE_PRIO_HIGH);
 }
 
@@ -603,11 +658,19 @@ static int lock_clines(struct ocf_request *req)
 	if (req->rw == OCF_READ && ocf_engine_is_hit(req)) {
 		lock_type = OCF_READ;
 	} else if (ocf_engine_shared_read_miss(req)) {
+		int lock;
+
+		/* Set before the lock: a grant may resume the request on
+		 * another thread before this returns */
 		req->shared_miss = true;
 		ocf_engine_downgrade_remapped(req);
-		env_atomic64_inc(&req->cache->shared_read_miss.locked);
-		return ocf_req_async_lock_rd_miss(c, req,
+		lock = ocf_req_async_lock_rd_miss(c, req,
 				req->engine_cbs->resume);
+		if (lock < 0)
+			ocf_engine_shared_miss_lock_error(req);
+		else
+			env_atomic64_inc(&req->cache->shared_read_miss.locked);
+		return lock;
 	}
 
 	return lock_type == OCF_WRITE ?
