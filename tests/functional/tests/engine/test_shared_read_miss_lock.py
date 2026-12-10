@@ -1885,3 +1885,68 @@ def test_multi_line_overlap_stress(mkrig, mode, seed):
     c = r.counters()
     print("multi-line stress counters", total, c)
     assert c["locked"] > 50, c
+
+
+# ------------------------------------------------- occupancy skew: evicting a leftover line
+#
+# A line left mapped with no valid sector (a hit waited on it when a miss failed)
+# was already counted out of cached_clines by __set_cache_line_invalid /
+# set_cache_line_invalid_keep_mapped. ocf_lru_invalidate() decrements it again when
+# eviction later takes the line. The cases above refill the leftover by reading it
+# back, so they never saw this.
+
+def make_leftover_line(r, line):
+    """Leave `line` mapped with no valid sector, as test_hit_vs_failing_partial_hit_backfill"""
+    base = line * LINE
+    s_off, s_len = 16 * KiB, 8 * KiB
+    r.expect(r.read(base + s_off, s_len).wait())     # S valid and clean
+    r.settle()
+    r.hold_core_reads()
+    r.hold_backfill()
+    m = r.read(base + 8 * KiB, 32 * KiB)             # covers S plus invalid sectors
+    (hm,) = r.wait_core_held(1)
+    r.core_gate.stop_holding()
+    r.core_gate.release(hm)
+    (wm,) = r.wait_cache_held(1)
+    box = {}
+
+    def issue_h():
+        box["h"] = r.read(base + s_off, s_len)
+        r.wait_lock_waiting(1)                       # queued behind M
+        box["in_window"] = box["h"].ev.wait(WINDOW)
+
+    r.cache_gate.release(wm, error=True, between=issue_h)
+    m.wait()
+    box["h"].wait()
+    r.cache_gate.stop_holding()
+    r.settle()
+    return box["h"]
+
+
+def occupancy_blocks(r):
+    return r.core.get_stats()["usage"]["occupancy"]["value"]
+
+
+def test_evicted_leftover_line_occupancy(mkrig, mode, knob):
+    r = mkrig(mode=mode, knob=knob, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
+    nl = r.cache.get_stats()["conf"]["size"].B // LINE
+    LEFT = 20
+    make_leftover_line(r, LEFT)
+    sc = scan_lines(r.cache, r.core)
+    occ = occupancy_blocks(r)
+    print("after leftover: %r occupancy %d blocks" % (sc, occ))
+    pre_skew = occ - sc["mapped_valid"] * (LINE // 4096)
+    has_leftover = r.cline(LEFT) >= 0 and sc["mapped_invalid"] == 1
+    # evict: read twice the cache size of other core lines
+    for l in range(100, 100 + 2 * nl):
+        r.expect(r.read(l * LINE, LINE).wait())
+    r.settle()
+    sc = scan_lines(r.cache, r.core)
+    occ = occupancy_blocks(r)
+    print("leftover present before eviction: %s; after: leftover mapped %s %r occupancy %d blocks (expected %d)" % (
+        has_leftover, r.cline(LEFT) >= 0, sc, occ, sc["mapped_valid"] * (LINE // 4096)))
+    assert r.cline(LEFT) < 0, "leftover line was not evicted"
+    print("skew before eviction: %d blocks" % pre_skew)
+    assert occ == sc["mapped_valid"] * (LINE // 4096), \
+        "occupancy %d blocks != %d mapped lines after evicting the leftover line" % (occ, sc["mapped_valid"])
+    r.check()
