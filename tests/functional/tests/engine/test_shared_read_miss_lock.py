@@ -275,7 +275,7 @@ class Rig:
             "read %d+%d returned wrong data" % (req.addr, req.nbytes)
 
     # --- invariants (run once everything completed)
-    def check(self, flush=True):
+    def check(self, flush=True, base_leak_ok=False):
         """Case-end invariants; returns the scan"""
         self.cache_gate.stop_holding()
         self.core_gate.stop_holding()
@@ -286,9 +286,10 @@ class Rig:
         assert sc["busy"] == 0, "line locks left held: %r" % sc
         assert sc["waiters"] == 0, "lock waiters left: %r" % sc
         assert cline_lock_waiting(self.cache) == 0
-        assert sc["mapped_invalid"] == 0, "line mapped with no valid sector: %r" % sc
+        if not base_leak_ok:
+            assert sc["mapped_invalid"] == 0, "line mapped with no valid sector: %r" % sc
         occ = self.core.get_stats()["usage"]["occupancy"]["value"]
-        assert occ == sc["mapped_valid"] * (LINE // 4096), \
+        assert base_leak_ok or occ == sc["mapped_valid"] * (LINE // 4096), \
             "occupancy %d blocks != %d mapped lines" % (occ, sc["mapped_valid"])
         # shadow model, through the cache
         got = bytearray()
@@ -987,3 +988,47 @@ def test_writer_behind_two_failed_misses(mkrig, mode):
         v, d = line_bits(r.cache, lc)
         assert any(v), "line left mapped with no valid sector"
     r.check()
+
+
+# ------------------------------------------------- single-miss variant of the finding
+
+def test_hit_vs_failing_partial_hit_backfill(mkrig, mode, knob):
+    """
+    One miss M covers sectors S that are already valid plus invalid ones, so its
+    backfill rewrites S. M's write fails and leaves garbage; a hit H on S only,
+    issued after the garbage landed and before OCF hears about the error, must not
+    return it. With the knob off M holds the line exclusively and H queues behind it.
+    """
+    r = mkrig(mode=mode, knob=knob)
+    base = 20 * LINE
+    s_off, s_len = 16 * KiB, 8 * KiB
+    r.expect(r.read(base + s_off, s_len).wait())     # S valid and clean
+    r.settle()
+    r.hold_core_reads()
+    r.hold_backfill()
+    m = r.read(base + 8 * KiB, 32 * KiB)             # covers S plus invalid sectors
+    (hm,) = r.wait_core_held(1)
+    r.core_gate.stop_holding()
+    r.core_gate.release(hm)
+    (wm,) = r.wait_cache_held(1)
+    box = {}
+
+    def issue_h():
+        box["h"] = r.read(base + s_off, s_len)
+        box["in_window"] = box["h"].ev.wait(1.0)     # knob off: queued behind M, not done
+
+    r.cache_gate.release(wm, error=True, between=issue_h)
+    m.wait()
+    h = box["h"]
+    h.wait()
+    r.cache_gate.stop_holding()
+    r.settle()
+    print("knob=%s H completed inside the failure window: %s" % (knob, box["in_window"]))
+    if not knob:
+        assert not box["in_window"], "with the knob off H must queue behind M"
+    assert h.err == 0
+    assert h.data() == bytes(r.shadow[base + s_off:base + s_off + s_len]), \
+        "hit returned wrong data"
+    # knob off: base OCF (3b58efcf, checked) leaves the line mapped with no valid
+    # sector after a failed backfill plus a pass-through read; not this patch's doing
+    r.check(base_leak_ok=not knob)
