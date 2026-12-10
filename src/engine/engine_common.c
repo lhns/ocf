@@ -429,10 +429,13 @@ static void ocf_engine_remap(struct ocf_request *req)
 
 /*
  * Shared read-miss lock: a read miss whose lines are all mapped (some just by
- * this request) and clean, and need no partition move, takes the line locks
- * shared. Nothing in such a miss needs exclusivity: writes still take the
- * exclusive lock, so none can land between the core read and the valid-bit
- * update, and eviction cannot take a line held shared. Dirty lines must be
+ * this request) and clean, and need no partition move, takes the line locks in
+ * the shared-miss class (OCF_ALOCK_RD_MISS). Misses share a line with each
+ * other; writes still take the exclusive lock, so none can land between the
+ * core read and the valid-bit update, and eviction cannot take a held line.
+ * Cache hits (OCF_READ) are excluded too: a backfill rewrites already valid
+ * sectors (partial hit, overlapping misses), and if that cache write fails
+ * after changing them, a hit must not have read them. Dirty lines must be
  * cleaned first, which stays under the exclusive lock. pt classes never get
  * here (ocf_read_pt).
  */
@@ -452,8 +455,10 @@ static void ocf_engine_downgrade_remapped(struct ocf_request *req)
 	uint32_t i;
 
 	for (i = 0; i < req->core_line_count; i++) {
-		if (req->map[i].status == LOOKUP_REMAPPED)
-			ocf_alock_downgrade_one_wr(c, req->map[i].coll_idx);
+		if (req->map[i].status == LOOKUP_REMAPPED) {
+			ocf_alock_downgrade_one_wr_to_rd_miss(c,
+					req->map[i].coll_idx);
+		}
 	}
 }
 
@@ -516,8 +521,9 @@ static void ocf_engine_shared_miss_set_valid(struct ocf_request *req)
  * every mapped line as cached. That decision and the unlock of lines nobody
  * waits for happen under the hash bucket write lock, so no one can look a line
  * up and join it in between. A line with waiters only changes hands (a writer
- * waits at the head), so it is unlocked after the bucket lock is dropped:
- * granting a waiter may run its handler synchronously.
+ * or a plain reader waits at the head; no one joins past a waiter), so it is
+ * unlocked after the bucket lock is dropped: granting a waiter may run its
+ * handler synchronously.
  */
 void ocf_engine_shared_miss_release(struct ocf_request *req,
 		enum ocf_shared_miss_exit exit)
@@ -555,7 +561,7 @@ void ocf_engine_shared_miss_release(struct ocf_request *req,
 			continue;
 
 		if (!metadata_test_valid_any(cache, line) &&
-				ocf_alock_is_sole_reader(c, line)) {
+				ocf_alock_is_sole_rd_miss(c, line)) {
 			ocf_metadata_start_collision_shared_access(cache, line);
 			set_cache_line_invalid_no_flush(cache, 0,
 					ocf_line_end_block(cache), line);
@@ -597,10 +603,11 @@ static int lock_clines(struct ocf_request *req)
 	if (req->rw == OCF_READ && ocf_engine_is_hit(req)) {
 		lock_type = OCF_READ;
 	} else if (ocf_engine_shared_read_miss(req)) {
-		lock_type = OCF_READ;
 		req->shared_miss = true;
 		ocf_engine_downgrade_remapped(req);
 		env_atomic64_inc(&req->cache->shared_read_miss.locked);
+		return ocf_req_async_lock_rd_miss(c, req,
+				req->engine_cbs->resume);
 	}
 
 	return lock_type == OCF_WRITE ?

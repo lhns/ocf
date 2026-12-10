@@ -109,11 +109,16 @@ err_alloc:
 }
 
 /*
- * A shared read miss granted after a write made one of its lines dirty. The
- * dirty line must be cleaned before the miss, under the exclusive lock (not
- * pt: ocf_read_pt_do() would clean under the shared lock). Release and start
- * the read over: the new lookup sees the dirty line and locks exclusive, and
- * maps again any line the release unmapped.
+ * A shared read miss whose refresh no longer fits the shared-miss lock:
+ * - a write made one of its lines dirty. The dirty line must be cleaned before
+ *   the miss, under the exclusive lock (not pt: ocf_read_pt_do() would clean
+ *   under the shared lock);
+ * - it became a full hit (another miss or a write filled it while it waited).
+ *   A hit must not read the cache under the shared-miss class: other holders'
+ *   backfills may be rewriting those sectors;
+ * - a line needs a partition move, which takes the exclusive lock.
+ * Release and start the read over: the new lookup locks as the request now
+ * needs, and maps again any line the release unmapped.
  */
 static void _ocf_read_generic_restart(struct ocf_request *req)
 {
@@ -128,8 +133,8 @@ static void _ocf_read_generic_restart(struct ocf_request *req)
 
 static int _ocf_read_generic_do(struct ocf_request *req)
 {
-	if (req->shared_miss && ocf_engine_is_miss(req) &&
-			req->info.dirty_any) {
+	if (req->shared_miss && (ocf_engine_is_hit(req) ||
+			req->info.dirty_any || ocf_engine_needs_repart(req))) {
 		_ocf_read_generic_restart(req);
 		return 0;
 	}
