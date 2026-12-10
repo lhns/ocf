@@ -1950,3 +1950,69 @@ def test_evicted_leftover_line_occupancy(mkrig, mode, knob):
     assert occ == sc["mapped_valid"] * (LINE // 4096), \
         "occupancy %d blocks != %d mapped lines after evicting the leftover line" % (occ, sc["mapped_valid"])
     r.check()
+
+
+@pytest.mark.parametrize("fail", ["core_read", "backfill"])
+def test_evicted_never_valid_line_occupancy(mkrig, mode, knob, fail):
+    """
+    A line mapped by a miss that never got a valid sector, left mapped because a
+    request waited on it when the miss failed, then evicted unread. The waiter is a
+    sequential-cutoff read: it takes the line's plain-reader lock (queued behind the
+    miss) and goes to the core, so it neither refills nor unmaps the line.
+    """
+    r = mkrig(mode=mode, knob=knob, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
+    nl = r.cache.get_stats()["conf"]["size"].B // LINE
+    NEW = 20
+    base = NEW * LINE
+    # sequential read stream ending at `base`, so a read at `base` is cut off to pass-through
+    r.core.set_seq_cut_off_policy(SeqCutOffPolicy.ALWAYS)
+    r.core.set_seq_cut_off_threshold(Size.from_KiB(64))
+    r.core.set_seq_cut_off_promotion(1)
+    r.expect(r.read(base - 64 * KiB, 32 * KiB).wait())
+    r.expect(r.read(base - 32 * KiB, 32 * KiB).wait())
+    r.settle()
+    assert r.cline(NEW) < 0
+    r.hold_core_reads()
+    if fail == "backfill":
+        r.hold_backfill()
+    m = r.read(base + 32 * KiB, 8 * KiB)             # miss on a fresh line
+    (hm,) = r.wait_core_held(1)
+    if fail == "core_read":
+        r.core_gate.stop_holding()
+    else:
+        r.core_gate.stop_holding()
+        r.core_gate.release(hm)
+        (wm,) = r.wait_cache_held(1)
+    assert r.cline(NEW) >= 0
+    pt = r.read(base, 8 * KiB)                       # cut off, queued behind M on the line
+    r.wait_lock_waiting(1)
+    assert not pt.done
+    if fail == "core_read":
+        r.core_gate.release(hm, error=True)
+    else:
+        r.cache_gate.release(wm, error=True)
+    m.wait()
+    pt.wait()
+    assert (m.err != 0) == (fail == "core_read")     # a failed backfill does not fail the read
+    r.expect(pt)
+    r.cache_gate.stop_holding()
+    r.settle()
+    sc = scan_lines(r.cache, r.core)
+    left = r.cline(NEW) >= 0 and sc["mapped_invalid"] == 1
+    # the warm-up reads left valid lines; the occupancy counts only those
+    print("never-valid line left mapped before eviction: %s %r occupancy %d blocks" % (
+        left, sc, occupancy_blocks(r)))
+    assert left, "scenario did not leave the never-valid line mapped: %r" % sc
+    assert occupancy_blocks(r) == sc["mapped_valid"] * (LINE // 4096)
+    r.core.set_seq_cut_off_policy(SeqCutOffPolicy.NEVER)
+    for l in range(100, 100 + 2 * nl):
+        r.expect(r.read(l * LINE, LINE).wait())
+    r.settle()
+    sc = scan_lines(r.cache, r.core)
+    occ = occupancy_blocks(r)
+    print("after eviction: leftover mapped %s %r occupancy %d blocks (expected %d)" % (
+        r.cline(NEW) >= 0, sc, occ, sc["mapped_valid"] * (LINE // 4096)))
+    assert r.cline(NEW) < 0, "never-valid line was not evicted"
+    assert occ == sc["mapped_valid"] * (LINE // 4096), \
+        "occupancy %d blocks != %d mapped lines after evicting the never-valid line" % (occ, sc["mapped_valid"])
+    r.check()
