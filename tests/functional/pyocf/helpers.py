@@ -114,7 +114,7 @@ def scan_lines(cache, core):
 
 
 def cline_lock_state(cache, line):
-    """Raw lock byte: 0 idle, 1-254 readers, 255 writer"""
+    """Raw lock byte: 0 idle, 1-127 readers, 0x81-0xfe shared-miss holders, 255 writer"""
     return int(OcfLib.getInstance().ocf_test_cline_lock_state(cache, line))
 
 

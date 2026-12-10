@@ -53,6 +53,8 @@ SPL = LINE // SEC  # sectors per line
 KiB = 1024
 R, W = IoDir.READ, IoDir.WRITE
 IO_ERR = -OcfErrorCode.OCF_ERR_IO
+RD_MISS = 0x80  # lock byte flag of the shared-miss reader class (utils_alock.c)
+WINDOW = 0.5    # how long a request issued inside a failure window may take
 
 # SRL_KNOB=off runs the whole file with the knob forced off: cases that assert
 # concurrency (N core reads in flight) must then fail, the rest must still pass.
@@ -275,8 +277,13 @@ class Rig:
             "read %d+%d returned wrong data" % (req.addr, req.nbytes)
 
     # --- invariants (run once everything completed)
-    def check(self, flush=True, base_leak_ok=False):
-        """Case-end invariants; returns the scan"""
+    def check(self, flush=True, base_leak_ok=False, leak_lines_ok=False):
+        """
+        Case-end invariants; returns the scan. leak_lines_ok tolerates lines left
+        mapped with no valid sector (occupancy still checked): a failed miss leaves
+        its line mapped when a request waits for it, which on base OCF too is
+        unmapped only by a later owner (__set_cache_line_invalid with waiters).
+        """
         self.cache_gate.stop_holding()
         self.core_gate.stop_holding()
         assert not self.core_gate.held and not self.cache_gate.held
@@ -286,7 +293,7 @@ class Rig:
         assert sc["busy"] == 0, "line locks left held: %r" % sc
         assert sc["waiters"] == 0, "lock waiters left: %r" % sc
         assert cline_lock_waiting(self.cache) == 0
-        if not base_leak_ok:
+        if not (base_leak_ok or leak_lines_ok):
             assert sc["mapped_invalid"] == 0, "line mapped with no valid sector: %r" % sc
         occ = self.core.get_stats()["usage"]["occupancy"]["value"]
         assert base_leak_ok or occ == sc["mapped_valid"] * (LINE // 4096), \
@@ -307,6 +314,10 @@ class Rig:
             self.check_data(core_now, "core content")
         sc = scan_lines(self.cache, self.core)
         assert sc["busy"] == 0 and sc["waiters"] == 0
+        if leak_lines_ok:
+            # the read-back went through every core line: a line left mapped
+            # with no valid sector was refilled, not stuck
+            assert sc["mapped_invalid"] == 0, "leftover line not refilled: %r" % sc
         return sc
 
     def check_data(self, got, what="read back"):
@@ -681,7 +692,8 @@ def test_cache_full_concurrent_misses(mkrig, mode, knob, capfd):
     cl, lock = r.lines_state(hot)
     assert cl >= 0
     if knob:
-        assert lock == N, "line must be held by %d shared readers, lock byte %d" % (N, lock)
+        assert lock == RD_MISS | N, \
+            "line must be held by %d shared-miss holders, lock byte %#x" % (N, lock)
     # more evictions meanwhile must not take the held lines
     more = [r.read(l * LINE, 8 * KiB) for l in range(120, 128) if r.cline(l) < 0][:4]
     time.sleep(0.1)
@@ -891,10 +903,12 @@ def test_hit_vs_failing_backfill_of_overlapping_miss(mkrig, mode, when):
     and leaves garbage on the device.
 
     The gate only scribbles when A's write is released, so
-      while_write_held: H reads before A's write has touched the device,
-      after_scribble_before_completion: H reads after the garbage landed but before
+      while_write_held: H is issued before A's write has touched the device,
+      after_scribble_before_completion: H is issued after the garbage landed but before
         OCF hears about the failure (the window a real device has during a failing write),
-      after_purge: H reads after A's failure was handled.
+      after_purge: H is issued after A's failure was handled.
+    In the first two, A still holds the line in the shared-miss class, so H (a hit)
+    must queue behind it and complete only after A's failure was handled.
     """
     r = mkrig(mode=mode)
     base = 12 * LINE
@@ -908,8 +922,13 @@ def test_hit_vs_failing_backfill_of_overlapping_miss(mkrig, mode, when):
 
     def issue_h():
         r.core_gate.stop_holding()
+        cache_reads = r.cache_gate.count(lambda rw, ad, nb: rw == R)
         h_holder["h"] = r.read(base + off, n)
-        h_holder["h"].wait()
+        if when != "after_purge":
+            r.wait_lock_waiting(1)                # H queued behind A
+        h_holder["in_window"] = h_holder["h"].ev.wait(WINDOW)
+        h_holder["cache_read_in_window"] = \
+            r.cache_gate.count(lambda rw, ad, nb: rw == R) > cache_reads
 
     if when == "while_write_held":
         issue_h()
@@ -928,13 +947,18 @@ def test_hit_vs_failing_backfill_of_overlapping_miss(mkrig, mode, when):
         issue_h()
     a.wait()
     h = h_holder["h"]
+    h.wait()
     r.cache_gate.stop_holding()
     r.settle()
     r.expect(a); r.expect(b)
+    if when != "after_purge":
+        assert not h_holder["in_window"], "H completed while A held the line"
+        assert not h_holder["cache_read_in_window"], "H read the cache while A held the line"
     assert h.err == 0
     assert h.data() == bytes(r.shadow[base + off:base + off + n]), \
         "hit returned wrong data (%s)" % when
-    r.check()
+    # H waited on the line when A failed: A cannot unmap it (base parity, see check)
+    r.check(leak_lines_ok=(when != "after_purge"))
 
 
 # ------------------------------------------------- discard behind a shared holder
@@ -1015,7 +1039,8 @@ def test_hit_vs_failing_partial_hit_backfill(mkrig, mode, knob):
 
     def issue_h():
         box["h"] = r.read(base + s_off, s_len)
-        box["in_window"] = box["h"].ev.wait(1.0)     # knob off: queued behind M, not done
+        r.wait_lock_waiting(1)                       # queued behind M
+        box["in_window"] = box["h"].ev.wait(WINDOW)
 
     r.cache_gate.release(wm, error=True, between=issue_h)
     m.wait()
@@ -1024,11 +1049,293 @@ def test_hit_vs_failing_partial_hit_backfill(mkrig, mode, knob):
     r.cache_gate.stop_holding()
     r.settle()
     print("knob=%s H completed inside the failure window: %s" % (knob, box["in_window"]))
-    if not knob:
-        assert not box["in_window"], "with the knob off H must queue behind M"
+    # knob off: M holds the line exclusive; on: in the shared-miss class. Either way
+    # H, a hit, queues behind M
+    assert not box["in_window"], "H must queue behind M"
     assert h.err == 0
     assert h.data() == bytes(r.shadow[base + s_off:base + s_off + s_len]), \
         "hit returned wrong data"
-    # knob off: base OCF (3b58efcf, checked) leaves the line mapped with no valid
-    # sector after a failed backfill plus a pass-through read; not this patch's doing
-    r.check(base_leak_ok=not knob)
+    # H waited on the line when M failed, so M cannot unmap it; H then reads it as
+    # a miss in pass-through. Base OCF (3b58efcf, checked) does the same; with the
+    # knob off it also skews occupancy, hence base_leak_ok there
+    r.check(base_leak_ok=not knob, leak_lines_ok=True)
+
+
+# ------------------------------------------------- round 3: shared-miss reader class
+#
+# Shared-miss holders share a line with each other but exclude plain readers
+# (hits, pt): a hit never reads sectors a shared backfill may be rewriting.
+
+def cache_reads(r):
+    return r.cache_gate.count(lambda rw, a, n: rw == R and a >= r.data_off)
+
+
+def hold_cache_reads(r):
+    r.cache_gate.hold_when(lambda rw, a, n: rw == R and a >= r.data_off)
+
+
+def wait_cache_reads_held(r, n):
+    return r.cache_gate.wait_held(n, lambda rw, a, nb: rw == R and a >= r.data_off)
+
+
+def partial_line(r, line, full):
+    """
+    A line with sectors 16..24 KiB valid: `line`, or with `full` the first core line
+    not cached after filling the cache. Returns (line, base address).
+    """
+    if full:
+        fill_cache(r, 128)
+        line = next(l for l in range(128) if r.cline(l) < 0)
+    base = line * LINE
+    r.expect(r.read(base + 16 * KiB, 8 * KiB).wait())
+    r.settle()
+    if full:
+        sc = scan_lines(r.cache, r.core)
+        nl = r.cache.get_stats()["conf"]["size"].B // LINE
+        assert sc["mapped_valid"] == nl, "cache not full: %r" % sc
+    r.core_gate.reset_log()
+    r.cache_gate.reset_log()
+    return line, base
+
+
+def full_param():
+    return pytest.mark.parametrize("full", [False, True], ids=["room", "full"])
+
+
+@full_param()
+def test_hit_during_shared_miss_waits(mkrig, mode, full):
+    """M (partial hit) holds the line; a hit H on its valid sectors queues, reads nothing"""
+    r = mkrig(mode=mode, cache_size=CACHE_FULL if full else Size.from_MiB(64))
+    L, base = partial_line(r, 21, full)
+    r.hold_core_reads()
+    m = r.read(base + 8 * KiB, 32 * KiB)
+    r.wait_core_held(1)
+    cl, lock = r.lines_state(L)
+    assert lock == RD_MISS | 1, "%#x" % lock
+    h = r.read(base + 16 * KiB, 8 * KiB)
+    r.wait_lock_waiting(1)
+    time.sleep(0.1)
+    assert not h.done and cache_reads(r) == 0, "H read the cache while M held the line"
+    r.drain()
+    r.expect(m); r.expect(h)
+    r.check()
+
+
+@full_param()
+def test_shared_miss_waits_for_hit(mkrig, mode, full):
+    """A hit H holds the line (its cache read in flight); a partial-hit miss M queues"""
+    r = mkrig(mode=mode, cache_size=CACHE_FULL if full else Size.from_MiB(64))
+    L, base = partial_line(r, 22, full)
+    hold_cache_reads(r)
+    h = r.read(base + 16 * KiB, 8 * KiB)
+    (hh,) = wait_cache_reads_held(r, 1)
+    assert r.lines_state(L)[1] == 1
+    m = r.read(base + 8 * KiB, 32 * KiB)
+    r.wait_lock_waiting(1)
+    time.sleep(0.1)
+    assert r.core_reads() == 0 and not m.done, "M went ahead of the hit holding the line"
+    r.cache_gate.stop_holding()
+    r.cache_gate.release(hh)
+    h.wait(); m.wait()
+    r.settle()
+    r.expect(h); r.expect(m)
+    c = r.counters()
+    assert c["locked"] >= 1 and c["restarted"] == 0, c
+    r.check()
+
+
+def test_hit_after_shared_miss_is_plain_hit(mkrig, mode):
+    r = mkrig(mode=mode)
+    L, base = partial_line(r, 23, False)
+    m = r.read(base + 8 * KiB, 32 * KiB).wait()
+    r.settle()
+    n0 = r.core_reads()
+    hold_cache_reads(r)
+    hs = [r.read(base + 8 * KiB + k * 8 * KiB, 8 * KiB) for k in range(3)]
+    wait_cache_reads_held(r, 3)                  # hits still share the line
+    assert r.lines_state(23)[1] == 3
+    r.cache_gate.stop_holding()
+    r.cache_gate.release_all()
+    for q in hs:
+        r.expect(q.wait())
+    assert r.core_reads() == n0
+    r.expect(m)
+    r.check()
+
+
+def test_miss_does_not_join_past_queued_hit(mkrig, mode):
+    """M1 holds; H (hit) queues; M2 (miss) must queue behind H, not join M1"""
+    r = mkrig(mode=mode)
+    _, base = partial_line(r, 24, False)
+    r.hold_core_reads()
+    m1 = r.read(base + 32 * KiB, 8 * KiB)
+    (h1,) = r.wait_core_held(1)
+    h = r.read(base + 16 * KiB, 8 * KiB)
+    r.wait_lock_waiting(1)
+    m2 = r.read(base + 48 * KiB, 8 * KiB)
+    r.wait_lock_waiting(2)
+    time.sleep(0.1)
+    assert len(r.core_held()) == 1, "M2 joined past the queued hit"
+    hold_cache_reads(r)
+    r.core_gate.release(h1)
+    m1.wait()
+    (hh,) = wait_cache_reads_held(r, 1)        # H granted, reading the cache
+    time.sleep(0.1)
+    assert r.core_reads() == 1 and not m2.done, "M2 ran while H held the line"
+    r.cache_gate.stop_holding()
+    r.cache_gate.release(hh)
+    h.wait()
+    r.wait_core_held(1)                         # now M2
+    r.drain()
+    for q in (m1, h, m2):
+        r.expect(q)
+    r.check()
+
+
+def test_writer_queued_behind_misses_blocks_hits(mkrig, mode):
+    """Misses hold; W queues; a later hit queues behind W and sees W's data"""
+    r = mkrig(mode=mode)
+    _, base = partial_line(r, 25, False)
+    r.hold_core_reads()
+    ms = [r.read(base + 32 * KiB + k * 8 * KiB, 8 * KiB) for k in range(2)]
+    r.wait_core_held(2)
+    wdata = pattern(31, (base + 16 * KiB) // SEC, 8 * KiB // SEC)
+    w = r.write(base + 16 * KiB, wdata)
+    r.wait_lock_waiting(1)
+    h = r.read(base + 16 * KiB, 8 * KiB)
+    r.wait_lock_waiting(2)
+    time.sleep(0.1)
+    assert not w.done and not h.done and cache_reads(r) == 0
+    r.drain()
+    assert w.err == 0
+    r.expect(h)
+    assert h.data() == wdata
+    for q in ms:
+        r.expect(q)
+    r.check()
+
+
+def test_queued_miss_turned_full_hit_restarts(mkrig, mode):
+    """
+    M, a shared miss, queues behind X, an exclusive miss (knob off for X only) whose
+    backfill fills all of M's sectors. Granted, M is a full hit: it must not read the
+    cache in the shared-miss class. It restarts and reads as a plain hit.
+    """
+    r = mkrig(mode=mode)
+    L = 26
+    base = L * LINE
+    r.expect(r.read(base + 48 * KiB, 8 * KiB).wait())   # line mapped, clean
+    r.settle()
+    r.core_gate.reset_log()
+    r.hold_core_reads()
+    r.cache.set_shared_read_miss_lock(False)
+    x = r.read(base, 32 * KiB)                           # exclusive miss
+    (hx,) = r.wait_core_held(1)
+    r.cache.set_shared_read_miss_lock(r.knob)
+    c0 = r.counters()
+    m = r.read(base + 8 * KiB, 8 * KiB)                  # shared miss, queued behind X
+    r.wait_lock_waiting(1)
+    c1 = r.counters()
+    assert c1["locked"] == c0["locked"] + (1 if r.knob else 0), (c0, c1)
+    r.core_gate.stop_holding()
+    r.core_gate.release(hx)
+    x.wait(); m.wait()
+    r.settle()
+    r.expect(x); r.expect(m)
+    c = r.counters()
+    if r.knob:
+        assert c["restarted"] == c0["restarted"] + 1, (c0, c)
+    assert r.core_reads() == 1, "M read the core though X made it a hit"
+    r.check()
+
+
+def test_hit_vs_failing_partial_hit_backfill_core_error(mkrig, mode):
+    """M's core read fails while H waits on M's line: H then reads correct data"""
+    r = mkrig(mode=mode)
+    _, base = partial_line(r, 27, False)
+    r.hold_core_reads()
+    m = r.read(base + 8 * KiB, 32 * KiB)
+    (hm,) = r.wait_core_held(1)
+    h = r.read(base + 16 * KiB, 8 * KiB)
+    r.wait_lock_waiting(1)
+    r.core_gate.stop_holding()
+    r.core_gate.release(hm, error=True)
+    m.wait(); h.wait()
+    r.settle()
+    assert m.err != 0
+    r.expect(h)
+    r.check(leak_lines_ok=True)
+
+
+@pytest.mark.parametrize("fail", ["first", "second"])
+def test_hits_wait_for_all_miss_holders(mkrig, mode, fail):
+    """
+    Two partial-hit misses rewrite S; one backfill fails (scribbles). Hits on S issued
+    while either holds the line queue until both left, and return correct data.
+    """
+    r = mkrig(mode=mode)
+    _, base = partial_line(r, 28, False)
+    r.hold_core_reads()
+    r.hold_backfill()
+    a = r.read(base + 8 * KiB, 32 * KiB)
+    b = r.read(base + 12 * KiB, 32 * KiB)
+    held = sorted(r.wait_core_held(2), key=lambda x: x.seq)
+    r.core_gate.stop_holding()
+    for x in held:
+        r.core_gate.release(x)
+    wa, wb = sorted(r.wait_cache_held(2), key=lambda x: x.seq)
+    bad, good = (wa, wb) if fail == "first" else (wb, wa)
+    hits = []
+
+    def issue():
+        hits.append(r.read(base + 16 * KiB, 8 * KiB))
+        r.wait_lock_waiting(len(hits))           # queued behind the miss holders
+
+    issue()
+    r.cache_gate.release(good)
+    r.queue.settle()
+    issue()
+    r.cache_gate.release(bad, error=True, between=issue)
+    a.wait(); b.wait()
+    for q in hits:
+        q.wait()
+    r.drain()
+    r.expect(a); r.expect(b)
+    for q in hits:
+        r.expect(q)
+    r.check(leak_lines_ok=True)
+
+
+def test_miss_class_count_cap(mkrig):
+    """More shared misses on one line than the class count holds: the rest wait"""
+    r = mkrig()
+    N = 130
+    r.hold_core_reads()
+    reqs = [r.read(29 * LINE + 8 * KiB, 4 * KiB) for _ in range(N)]
+    r.wait_core_held(126, timeout=30)
+    r.wait_lock_waiting(N - 126, timeout=30)
+    assert r.lines_state(29)[1] == 0xFE
+    r.drain(timeout=60)
+    for q in reqs:
+        r.expect(q)
+    r.check()
+
+
+def test_hit_class_count_cap(mkrig):
+    """More hits on one line than the reader count holds: the rest wait"""
+    r = mkrig()
+    base = 30 * LINE
+    r.expect(r.read(base, 8 * KiB).wait())
+    r.settle()
+    N = 130
+    hold_cache_reads(r)
+    reqs = [r.read(base, 4 * KiB) for _ in range(N)]
+    wait_cache_reads_held(r, 127)
+    r.wait_lock_waiting(N - 127, timeout=30)
+    assert r.lines_state(30)[1] == 0x7F
+    r.cache_gate.stop_holding()
+    r.cache_gate.release_all()
+    for q in reqs:
+        r.expect(q.wait(30))
+    r.settle()
+    r.check()
