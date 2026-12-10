@@ -822,3 +822,168 @@ def test_random_stress(mkrig, mode, seed):
     assert c["locked"] > 100 and c["gen_skipped"] > 0 and c["unmapped"] > 0, c
     if mode == CacheMode.WB:
         assert c["restarted"] > 0, c
+
+
+# ------------------------------------------------- round 2: scribbled failed writes
+
+def test_hit_line_not_marked_valid_after_purge(mkrig, mode):
+    """
+    C straddles L0 (its sectors there valid: LOOKUP_HIT, not written by C's backfill)
+    and a miss on L1. A, a miss on L0 covering C's sectors plus invalid ones, has its
+    backfill fail (garbage on the cache device) and purges the range. C must not
+    mark its L0 sectors valid afterwards.
+    """
+    r = mkrig(mode=mode)
+    L0, L1 = 10, 11
+    b0 = L0 * LINE
+    r.expect(r.read(b0 + 48 * KiB, 16 * KiB).wait())     # L0 sectors 48..64 KiB valid, clean
+    r.settle()
+    r.hold_core_reads()
+    r.hold_backfill()
+    a = r.read(b0 + 32 * KiB, 32 * KiB)                  # HIT_INVALID on L0, covers C's sectors
+    (ha,) = r.wait_core_held(1)
+    c = r.read(b0 + 48 * KiB, 24 * KiB)                  # L0 hit + L1 miss
+    held = r.wait_core_held(2)
+    hc = next(h for h in held if h.addr == b0 + 48 * KiB)
+    r.core_gate.release(ha)
+    (wa,) = r.wait_cache_held(1)
+    r.cache_gate.release(wa, error=True)                 # scribbles, then fails: A purges
+    a.wait()
+    # A's purge runs on the queue after the failure: wait until C's sectors are gone
+    wait_for(lambda: r.cline(L0) >= 0 and not any(line_bits(r.cache, r.cline(L0))[0][96:128]),
+             "A's purge")
+    r.core_gate.release(hc)
+    wait_for(lambda: len(r.held_cache()) == 1 or c.done, "C backfill")
+    r.cache_gate.stop_holding()
+    r.cache_gate.release_all()
+    c.wait()
+    r.settle()
+    r.core_gate.stop_holding()
+    r.expect(c)
+    lc = r.cline(L0)
+    if lc >= 0:
+        assert not any(line_bits(r.cache, lc)[0][96:128]), \
+            "L0 sectors C only looked up as hits are valid over a failed write"
+    r.expect(r.read(b0 + 48 * KiB, 16 * KiB).wait())
+    r.check()
+
+
+def _overlapping_shared_pair(r, base, off=8 * KiB, n=16 * KiB):
+    """A and B: shared misses on the same sectors, core reads done, backfill writes held"""
+    r.hold_core_reads()
+    r.hold_backfill()
+    a = r.read(base + off, n)
+    b = r.read(base + off, n)
+    ha, hb = sorted(r.wait_core_held(2), key=lambda h: h.seq)
+    r.core_gate.release(ha)
+    r.core_gate.release(hb)
+    wa, wb = sorted(r.wait_cache_held(2), key=lambda h: h.seq)
+    return a, b, wa, wb
+
+
+@pytest.mark.parametrize("when", ["while_write_held", "after_scribble_before_completion",
+                                  "after_purge"])
+def test_hit_vs_failing_backfill_of_overlapping_miss(mkrig, mode, when):
+    """
+    A and B miss the same sectors. B's backfill completes and sets the sectors valid
+    while A's cache write is still outstanding; a hit H reads them; A's write fails
+    and leaves garbage on the device.
+
+    The gate only scribbles when A's write is released, so
+      while_write_held: H reads before A's write has touched the device,
+      after_scribble_before_completion: H reads after the garbage landed but before
+        OCF hears about the failure (the window a real device has during a failing write),
+      after_purge: H reads after A's failure was handled.
+    """
+    r = mkrig(mode=mode)
+    base = 12 * LINE
+    off, n = 8 * KiB, 16 * KiB
+    a, b, wa, wb = _overlapping_shared_pair(r, base, off, n)
+    r.cache_gate.release(wb)                  # B's backfill done: sectors valid
+    b.wait()
+    r.queue.settle()
+    r.core_gate.stop_holding()
+    h_holder = {}
+
+    def issue_h():
+        r.core_gate.stop_holding()
+        h_holder["h"] = r.read(base + off, n)
+        h_holder["h"].wait()
+
+    if when == "while_write_held":
+        issue_h()
+        r.cache_gate.release(wa, error=True)
+    elif when == "after_scribble_before_completion":
+        r.cache_gate.release(wa, error=True, between=issue_h)
+    else:
+        r.cache_gate.release(wa, error=True)
+        a.wait()
+        # A's purge runs on the queue: wait until the sectors are gone
+        def purged():
+            lc = r.cline(12)
+            return lc < 0 or not any(line_bits(r.cache, lc)[0][16:48])
+        wait_for(purged, "A's purge")
+        r.cache_gate.stop_holding()
+        issue_h()
+    a.wait()
+    h = h_holder["h"]
+    r.cache_gate.stop_holding()
+    r.settle()
+    r.expect(a); r.expect(b)
+    assert h.err == 0
+    assert h.data() == bytes(r.shadow[base + off:base + off + n]), \
+        "hit returned wrong data (%s)" % when
+    r.check()
+
+
+# ------------------------------------------------- discard behind a shared holder
+
+def test_discard_waits_behind_shared_miss(mkrig, mode):
+    r = mkrig(mode=mode)
+    base = 14 * LINE
+    r.hold_core_reads()
+    m1 = r.read(base, 32 * KiB)
+    m2 = r.read(base + 16 * KiB, 32 * KiB)
+    held = r.wait_core_held(2)
+    # OCF discards only whole cache lines; the core discard (zeroing) goes first
+    io = r.vol.new_io(r.queue, base, LINE, W, 0, 0)
+    ev = threading.Event()
+    io.callback = lambda err: (setattr(io, "derr", err), ev.set())
+    io.submit_discard()
+    r.wait_lock_waiting(1)
+    assert not ev.is_set()
+    r.core_gate.stop_holding()
+    for h in held:
+        r.core_gate.release(h)
+    assert ev.wait(15), "discard never completed (deadlock behind the shared miss?)"
+    m1.wait(); m2.wait()
+    assert io.derr == 0
+    r.shadow[base:base + LINE] = bytes(LINE)    # the core discard zeroes the line
+    r.settle()
+    assert m1.err == 0 and m2.err == 0
+    r.check()
+
+
+# ------------------------------------------------- writer behind two failing shared holders
+
+def test_writer_behind_two_failed_misses(mkrig, mode):
+    r = mkrig(mode=mode)
+    base = 16 * LINE
+    r.hold_core_reads()
+    m1 = r.read(base, 8 * KiB)
+    m2 = r.read(base + 16 * KiB, 8 * KiB)
+    held = r.wait_core_held(2)
+    wdata = pattern(88, (base + 40 * KiB) // SEC, 8 * KiB // SEC)
+    w = r.write(base + 40 * KiB, wdata)
+    r.wait_lock_waiting(1)
+    r.core_gate.stop_holding()
+    for h in held:
+        r.core_gate.release(h, error=True)
+    m1.wait(); m2.wait(); w.wait()
+    r.settle()
+    assert m1.err != 0 and m2.err != 0 and w.err == 0
+    lc = r.cline(16)
+    if lc >= 0:
+        v, d = line_bits(r.cache, lc)
+        assert any(v), "line left mapped with no valid sector"
+    r.check()

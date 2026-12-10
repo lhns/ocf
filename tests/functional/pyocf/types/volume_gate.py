@@ -12,6 +12,7 @@ error), so a test decides when a core read or a backfill write finishes.
 
 import threading
 import time
+from ctypes import memset
 
 from .io import Io, IoDir
 from .shared import OcfErrorCode
@@ -33,9 +34,12 @@ class Held:
 
 
 class GateVolume(Volume):
-    def __init__(self, vol, uuid=None):
+    def __init__(self, vol, uuid=None, scribble=True):
         self.vol = vol
         super().__init__(uuid)
+        # A failed write leaves its LBAs indeterminate on a real device: overwrite
+        # the range with garbage before completing it with the error
+        self.scribble = scribble
         self.mtx = threading.RLock()
         self.log = []  # (rw, addr, nbytes) of every data I/O, in arrival order
         self.held = []
@@ -79,6 +83,7 @@ class GateVolume(Volume):
             self.log.append((IoDir(rw), addr, nbytes))
             if self.fail_pred and self.fail_pred(IoDir(rw), addr, nbytes):
                 self.failed.append((IoDir(rw), addr, nbytes))
+                self._scribble(rw, addr, nbytes)
                 Io.forward_end(token, -OcfErrorCode.OCF_ERR_IO)
                 return
             if self.hold_pred and self.hold_pred(IoDir(rw), addr, nbytes):
@@ -125,8 +130,19 @@ class GateVolume(Volume):
             time.sleep(0.002)
         raise AssertionError("expected %d held I/Os, have %r" % (n, self.held_ios(pred)))
 
-    def release(self, h, error=False):
-        """Complete one held I/O: forward it to the wrapped volume, or fail it"""
+    SCRIBBLE = 0xA5
+
+    def _scribble(self, rw, addr, nbytes):
+        if self.scribble and IoDir(rw) == IoDir.WRITE:
+            memset(self.vol.data_ptr + addr, self.SCRIBBLE, nbytes)
+
+    def release(self, h, error=False, between=None):
+        """
+        Complete one held I/O: forward it to the wrapped volume, or fail it. A failed
+        write first scribbles over its range; `between`, if given, runs after the
+        scribble and before the error is reported to OCF (a read issued from it
+        sees the garbage with the write not yet completed).
+        """
         with self.mtx:
             assert not h.done and h in self.held
             self.held.remove(h)
@@ -134,6 +150,9 @@ class GateVolume(Volume):
         if error:
             with self.mtx:
                 self.failed.append((h.rw, h.addr, h.nbytes))
+            self._scribble(h.rw, h.addr, h.nbytes)
+            if between:
+                between()
             Io.forward_end(h.token, -OcfErrorCode.OCF_ERR_IO)
         else:
             self.vol.do_forward_io(h.token, h.rw, h.addr, h.nbytes, h.offset)

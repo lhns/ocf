@@ -23,6 +23,7 @@ from ctypes import (
 )
 from enum import IntEnum, auto
 from datetime import timedelta
+import os
 import re
 
 from ..ocf import OcfLib
@@ -306,6 +307,10 @@ class Cache:
         )
         if status:
             raise OcfError("Creating cache instance failed", status)
+
+        # test-only switch: run existing tests with the shared read-miss lock on
+        if os.environ.get("OCF_TEST_SHARED_READ_MISS_LOCK") == "1":
+            self.set_shared_read_miss_lock(True)
 
         if init_mngmt_queue:
             self.mngt_queue = Queue(
@@ -853,6 +858,9 @@ class Cache:
         if c.results["error"]:
             self.device = None
             raise OcfError("Loading cache device failed", c.results["error"])
+
+        if os.environ.get("OCF_TEST_SHARED_READ_MISS_LOCK") == "1":
+            self.set_shared_read_miss_lock(True)
 
     @classmethod
     def load_standby_from_device(cls, device, owner=None, name="cache", cache_line_size=None):
