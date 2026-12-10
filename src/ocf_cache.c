@@ -350,8 +350,8 @@ void ocf_cache_get_shared_read_miss_lock(ocf_cache_t cache, bool *enabled,
 	if (info) {
 		info->locked = env_atomic64_read(
 				&cache->shared_read_miss.locked);
-		info->relocked_wr = env_atomic64_read(
-				&cache->shared_read_miss.relocked_wr);
+		info->restarted = env_atomic64_read(
+				&cache->shared_read_miss.restarted);
 		info->gen_skipped = env_atomic64_read(
 				&cache->shared_read_miss.gen_skipped);
 		info->unmapped = env_atomic64_read(

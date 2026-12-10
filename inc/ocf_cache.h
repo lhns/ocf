@@ -328,8 +328,8 @@ void ocf_cache_get_flush_skip(ocf_cache_t cache, bool *enabled,
 struct ocf_shared_read_miss_info {
 	uint64_t locked;
 	/*!< Read misses that took their cache line locks shared */
-	uint64_t relocked_wr;
-	/*!< Of those, found a dirty line once granted and relocked exclusive */
+	uint64_t restarted;
+	/*!< Of those, found a dirty line once granted and started over */
 	uint64_t gen_skipped;
 	/*!< Backfills that set no valid bits after another backfill failed */
 	uint64_t unmapped;

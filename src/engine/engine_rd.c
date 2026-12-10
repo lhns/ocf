@@ -108,54 +108,29 @@ err_alloc:
 	ocf_engine_forward_core_io_req(req, _ocf_read_generic_miss_complete);
 }
 
-static int _ocf_read_generic_do(struct ocf_request *req);
-
 /*
  * A shared read miss granted after a write made one of its lines dirty. The
  * dirty line must be cleaned before the miss, under the exclusive lock (not
- * pt: ocf_read_pt_do() would clean under the shared lock). Relock under the
- * hash bucket read lock: eviction trylocks the bucket, so it cannot take a
- * line in between. A deferred lock resumes through the usual refresh.
+ * pt: ocf_read_pt_do() would clean under the shared lock). Release and start
+ * the read over: the new lookup sees the dirty line and locks exclusive, and
+ * maps again any line the release unmapped.
  */
-static void _ocf_read_generic_relock_wr(struct ocf_request *req)
+static void _ocf_read_generic_restart(struct ocf_request *req)
 {
-	struct ocf_alock *c = ocf_cache_line_concurrency(req->cache);
-	uint32_t i;
-	int lock;
+	env_atomic64_inc(&req->cache->shared_read_miss.restarted);
 
-	env_atomic64_inc(&req->cache->shared_read_miss.relocked_wr);
-
-	/* Exclusive request locks skip LOOKUP_REMAPPED lines, which eviction
-	 * hands over locked; these are mapped and locked like any other now */
-	for (i = 0; i < req->core_line_count; i++) {
-		if (req->map[i].status == LOOKUP_REMAPPED)
-			req->map[i].status = LOOKUP_HIT_INVALID;
-	}
-
-	ocf_req_get(req);
-
-	ocf_hb_req_prot_lock_rd(req);
-	ocf_req_unlock_rd(c, req);
+	ocf_engine_shared_miss_release(req, OCF_SHARED_MISS_RESTART);
 	req->shared_miss = false;
-	lock = ocf_req_async_lock_wr(c, req, req->engine_cbs->resume);
-	ocf_hb_req_prot_unlock_rd(req);
 
-	if (lock == OCF_LOCK_ACQUIRED) {
-		_ocf_read_generic_do(req);
-	} else if (lock < 0) {
-		OCF_DEBUG_RQ(req, "LOCK ERROR %d", lock);
-		req->complete(req, lock);
-		ocf_req_put(req);
-	}
-
-	ocf_req_put(req);
+	ocf_req_clear(req);
+	ocf_queue_push_req_cb(req, ocf_read_generic, OCF_QUEUE_PRIO_HIGH);
 }
 
 static int _ocf_read_generic_do(struct ocf_request *req)
 {
 	if (req->shared_miss && ocf_engine_is_miss(req) &&
 			req->info.dirty_any) {
-		_ocf_read_generic_relock_wr(req);
+		_ocf_read_generic_restart(req);
 		return 0;
 	}
 

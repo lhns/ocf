@@ -95,7 +95,7 @@ class CacheMetadataSegment(IntEnum):
 class SharedReadMissInfo(Structure):
     _fields_ = [
         ("locked", c_uint64),
-        ("relocked_wr", c_uint64),
+        ("restarted", c_uint64),
         ("gen_skipped", c_uint64),
         ("unmapped", c_uint64),
     ]
@@ -337,7 +337,7 @@ class Cache:
         self.owner.lib.ocf_cache_set_shared_read_miss_lock(self.cache_handle, enabled)
 
     def get_shared_read_miss_lock(self):
-        """Returns (enabled, {locked, relocked_wr, gen_skipped, unmapped})"""
+        """Returns (enabled, {locked, restarted, gen_skipped, unmapped})"""
         enabled = c_bool()
         info = SharedReadMissInfo()
         self.owner.lib.ocf_cache_get_shared_read_miss_lock(

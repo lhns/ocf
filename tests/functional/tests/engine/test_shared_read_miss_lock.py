@@ -371,7 +371,7 @@ def test_disjoint_misses_one_line(mkrig, mode, knob):
     assert r.core_reads() == len(reqs_spec), "one core read per request"
     c = r.counters()
     assert (c["locked"] > 0) == knob, c
-    assert c["relocked_wr"] == 0 and c["gen_skipped"] == 0
+    assert c["restarted"] == 0 and c["gen_skipped"] == 0
     # everything is valid now: a re-read is all hits
     before = r.core_reads()
     r.core_gate.stop_holding()
@@ -471,7 +471,7 @@ def test_miss_behind_write_relocks_on_dirty(mkrig):
     # the miss now relocks exclusive, cleans the dirty sectors to the core, then reads
     held = r.wait_core_held(1)
     c = r.counters()
-    assert c["relocked_wr"] == 1, c
+    assert c["restarted"] == 1, c
     # the dirty data reached the core before the miss's read went out
     assert ctypes.string_at(r.core_gate.vol.data_ptr + base + 32 * KiB, 4 * KiB) == wdata
     r.core_gate.stop_holding()
@@ -821,4 +821,4 @@ def test_random_stress(mkrig, mode, seed):
     print("stress counters", c)
     assert c["locked"] > 100 and c["gen_skipped"] > 0 and c["unmapped"] > 0, c
     if mode == CacheMode.WB:
-        assert c["relocked_wr"] > 0, c
+        assert c["restarted"] > 0, c

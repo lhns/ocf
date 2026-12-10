@@ -45,7 +45,7 @@ static int _ocf_backfill_update_metadata(struct ocf_request *req)
 	ocf_cache_t cache = req->cache;
 
 	if (req->shared_miss) {
-		ocf_engine_shared_miss_update_metadata(req);
+		ocf_engine_shared_miss_release(req, OCF_SHARED_MISS_BACKFILLED);
 		ocf_req_put(req);
 		return 0;
 	}

@@ -235,9 +235,14 @@ struct ocf_engine_callbacks
  */
 int ocf_engine_prepare_clines(struct ocf_request *req);
 
-void ocf_engine_shared_miss_unlock(struct ocf_request *req);
+enum ocf_shared_miss_exit {
+	OCF_SHARED_MISS_BACKFILLED,	/* backfill written: set valid bits */
+	OCF_SHARED_MISS_FAILED,		/* core read or backfill failed: purge */
+	OCF_SHARED_MISS_RESTART,	/* no data: valid bits unchanged */
+};
 
-void ocf_engine_shared_miss_update_metadata(struct ocf_request *req);
+void ocf_engine_shared_miss_release(struct ocf_request *req,
+		enum ocf_shared_miss_exit exit);
 
 void ocf_engine_shared_miss_invalidate(struct ocf_request *req);
 

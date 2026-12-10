@@ -124,7 +124,7 @@ struct ocf_cache {
 	env_atomic backfill_err_gen;
 	struct ocf_shared_read_miss_stats {
 		env_atomic64 locked;
-		env_atomic64 relocked_wr;
+		env_atomic64 restarted;
 		env_atomic64 gen_skipped;
 		env_atomic64 unmapped;
 	} shared_read_miss;
