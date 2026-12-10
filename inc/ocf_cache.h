@@ -322,4 +322,43 @@ void ocf_cache_set_flush_skip(ocf_cache_t cache, bool enabled);
 void ocf_cache_get_flush_skip(ocf_cache_t cache, bool *enabled,
 		uint64_t *forwarded, uint64_t *skipped);
 
+/**
+ * @brief Shared read-miss lock counters (runtime only, since cache start)
+ */
+struct ocf_shared_read_miss_info {
+	uint64_t locked;
+	/*!< Read misses that took their cache line locks shared */
+	uint64_t relocked_wr;
+	/*!< Of those, found a dirty line once granted and relocked exclusive */
+	uint64_t gen_skipped;
+	/*!< Backfills that set no valid bits after another backfill failed */
+	uint64_t unmapped;
+	/*!< Lines left with no valid sectors, unmapped by their last holder */
+};
+
+/**
+ * @brief Enable or disable the shared read-miss line lock (runtime only)
+ *
+ * When enabled, a read miss on cache lines that are mapped and clean takes
+ * the line locks shared instead of exclusive, and a line it maps is
+ * downgraded to shared before the core read. Concurrent misses on one line
+ * then read the core in parallel. Writes, mapping, eviction, cleaning and
+ * dirty lines stay exclusive. Never persisted: off after every cache start
+ * or load.
+ *
+ * @param[in] cache Cache object
+ * @param[in] enabled New state
+ */
+void ocf_cache_set_shared_read_miss_lock(ocf_cache_t cache, bool enabled);
+
+/**
+ * @brief Get the shared read-miss lock state and counters
+ *
+ * @param[in] cache Cache object
+ * @param[out] enabled Switch state (optional)
+ * @param[out] info Counters (optional)
+ */
+void ocf_cache_get_shared_read_miss_lock(ocf_cache_t cache, bool *enabled,
+		struct ocf_shared_read_miss_info *info);
+
 #endif /* __OCF_CACHE_H__ */

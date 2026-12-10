@@ -92,6 +92,15 @@ class CacheMetadataSegment(IntEnum):
         return None
 
 
+class SharedReadMissInfo(Structure):
+    _fields_ = [
+        ("locked", c_uint64),
+        ("relocked_wr", c_uint64),
+        ("gen_skipped", c_uint64),
+        ("unmapped", c_uint64),
+    ]
+
+
 class CacheConfig(Structure):
     MAX_CACHE_NAME_SIZE = 32
     _fields_ = [
@@ -323,6 +332,18 @@ class Cache:
             self.cache_handle, byref(enabled), byref(forwarded), byref(skipped)
         )
         return bool(enabled.value), forwarded.value, skipped.value
+
+    def set_shared_read_miss_lock(self, enabled: bool):
+        self.owner.lib.ocf_cache_set_shared_read_miss_lock(self.cache_handle, enabled)
+
+    def get_shared_read_miss_lock(self):
+        """Returns (enabled, {locked, relocked_wr, gen_skipped, unmapped})"""
+        enabled = c_bool()
+        info = SharedReadMissInfo()
+        self.owner.lib.ocf_cache_get_shared_read_miss_lock(
+            self.cache_handle, byref(enabled), byref(info)
+        )
+        return bool(enabled.value), {n: getattr(info, n) for n, _ in info._fields_}
 
     def set_fallback_pt_error_threshold(self, threshold):
         self.write_lock()
@@ -1218,6 +1239,10 @@ lib.ocf_cache_set_flush_skip.argtypes = [c_void_p, c_bool]
 lib.ocf_cache_set_flush_skip.restype = None
 lib.ocf_cache_get_flush_skip.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p]
 lib.ocf_cache_get_flush_skip.restype = None
+lib.ocf_cache_set_shared_read_miss_lock.argtypes = [c_void_p, c_bool]
+lib.ocf_cache_set_shared_read_miss_lock.restype = None
+lib.ocf_cache_get_shared_read_miss_lock.argtypes = [c_void_p, c_void_p, c_void_p]
+lib.ocf_cache_get_shared_read_miss_lock.restype = None
 lib.ocf_mngt_cache_set_fallback_pt_error_threshold.argtypes = [c_void_p, c_uint32]
 lib.ocf_mngt_cache_set_fallback_pt_error_threshold.restype = c_int
 lib.ocf_cache_get_info.argtypes = [c_void_p, c_void_p]

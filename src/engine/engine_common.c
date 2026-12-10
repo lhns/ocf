@@ -427,13 +427,154 @@ static void ocf_engine_remap(struct ocf_request *req)
 	return;
 }
 
+/*
+ * Shared read-miss lock: a read miss whose lines are all mapped (some just by
+ * this request) and clean, and need no partition move, takes the line locks
+ * shared. Nothing in such a miss needs exclusivity: writes still take the
+ * exclusive lock, so none can land between the core read and the valid-bit
+ * update, and eviction cannot take a line held shared. Dirty lines must be
+ * cleaned first, which stays under the exclusive lock. pt classes never get
+ * here (ocf_read_pt).
+ */
+static bool ocf_engine_shared_read_miss(struct ocf_request *req)
+{
+	return req->rw == OCF_READ && !ocf_engine_is_hit(req) &&
+		!req->info.dirty_any && !ocf_engine_needs_repart(req) &&
+		env_atomic_read(&req->cache->shared_read_miss_lock);
+}
+
+/* Lines mapped by this request come write locked from eviction or the free
+ * list (ocf_lru_req_clines). Downgrade them in place: released, an idle and
+ * never valid line could be evicted before the request relocks it. */
+static void ocf_engine_downgrade_remapped(struct ocf_request *req)
+{
+	struct ocf_alock *c = ocf_cache_line_concurrency(req->cache);
+	uint32_t i;
+
+	for (i = 0; i < req->core_line_count; i++) {
+		if (req->map[i].status == LOOKUP_REMAPPED)
+			ocf_alock_downgrade_one_wr(c, req->map[i].coll_idx);
+	}
+}
+
+/* Clear the valid bits of the request's range, as ocf_engine_invalidate()
+ * does, but keep the lines mapped: other shared holders may still backfill
+ * into them. Caller holds the request's hash bucket write lock. */
+static void ocf_engine_shared_miss_purge(struct ocf_request *req)
+{
+	struct ocf_cache *cache = req->cache;
+	ocf_cache_line_t line;
+	uint32_t i;
+
+	for (i = 0; i < req->core_line_count; i++) {
+		if (req->map[i].status == LOOKUP_MISS)
+			continue;
+
+		line = req->map[i].coll_idx;
+
+		/* Cannot happen: making a line dirty takes the exclusive
+		 * lock. Never drop data not yet on the core. */
+		if (metadata_test_dirty(cache, line))
+			continue;
+
+		ocf_metadata_start_collision_shared_access(cache, line);
+		set_cache_line_invalid_keep_mapped(cache,
+				ocf_map_line_start_block(req, i),
+				ocf_map_line_end_block(req, i), req, i);
+		ocf_metadata_end_collision_shared_access(cache, line);
+	}
+}
+
+/* Release a shared read miss's line locks. A line left with no valid sectors
+ * (core read error, failed or skipped backfill, a miss that found the line
+ * gone dirty) is unmapped by its last holder: eviction counts every mapped
+ * line as cached. Caller holds the request's hash bucket write lock, so no
+ * one can look the lines up and queue on them in between. */
+void ocf_engine_shared_miss_unlock(struct ocf_request *req)
+{
+	struct ocf_cache *cache = req->cache;
+	struct ocf_alock *c = ocf_cache_line_concurrency(cache);
+	ocf_cache_line_t line;
+	uint32_t i;
+
+	ENV_BUG_ON(!req->shared_miss || req->alock_rw != OCF_READ);
+
+	for (i = 0; i < req->core_line_count; i++) {
+		if (req->map[i].status == LOOKUP_MISS)
+			continue;
+		if (!ocf_alock_is_index_locked(c, req, i))
+			continue;
+
+		line = req->map[i].coll_idx;
+
+		if (!metadata_test_valid_any(cache, line) &&
+				ocf_alock_is_sole_reader(c, line)) {
+			ocf_metadata_start_collision_shared_access(cache, line);
+			set_cache_line_invalid_no_flush(cache, 0,
+					ocf_line_end_block(cache), line);
+			ocf_metadata_end_collision_shared_access(cache, line);
+			env_atomic64_inc(&cache->shared_read_miss.unmapped);
+		}
+
+		ocf_alock_unlock_one_rd(c, line);
+		ocf_alock_mark_index_locked(c, req, i, false);
+	}
+}
+
+/* Backfill done: set the valid bits unless another backfill failed since this
+ * one was submitted. That one's failed cache write may have hit these sectors
+ * after this one's write, so they are purged instead. */
+void ocf_engine_shared_miss_update_metadata(struct ocf_request *req)
+{
+	struct ocf_cache *cache = req->cache;
+
+	ocf_hb_req_prot_lock_wr(req);
+
+	if (env_atomic_read(&cache->backfill_err_gen) ==
+			req->backfill_err_gen) {
+		ocf_set_valid_map_info(req);
+	} else {
+		env_atomic64_inc(&cache->shared_read_miss.gen_skipped);
+		ocf_engine_shared_miss_purge(req);
+	}
+
+	ocf_engine_shared_miss_unlock(req);
+
+	ocf_hb_req_prot_unlock_wr(req);
+}
+
+static int _ocf_engine_shared_miss_invalidate_do(struct ocf_request *req)
+{
+	ocf_hb_req_prot_lock_wr(req);
+	ocf_engine_shared_miss_purge(req);
+	ocf_engine_shared_miss_unlock(req);
+	ocf_hb_req_prot_unlock_wr(req);
+
+	ocf_req_put(req);
+
+	return 0;
+}
+
+/* Error path of a shared read miss, in place of ocf_engine_invalidate() */
+void ocf_engine_shared_miss_invalidate(struct ocf_request *req)
+{
+	ocf_queue_push_req_cb(req, _ocf_engine_shared_miss_invalidate_do,
+			OCF_QUEUE_ALLOW_SYNC | OCF_QUEUE_PRIO_HIGH);
+}
+
 static int lock_clines(struct ocf_request *req)
 {
 	struct ocf_alock *c = ocf_cache_line_concurrency(req->cache);
 	int lock_type = OCF_WRITE;
 
-	if (req->rw == OCF_READ && ocf_engine_is_hit(req))
+	if (req->rw == OCF_READ && ocf_engine_is_hit(req)) {
 		lock_type = OCF_READ;
+	} else if (ocf_engine_shared_read_miss(req)) {
+		lock_type = OCF_READ;
+		req->shared_miss = true;
+		ocf_engine_downgrade_remapped(req);
+		env_atomic64_inc(&req->cache->shared_read_miss.locked);
+	}
 
 	return lock_type == OCF_WRITE ?
 		ocf_req_async_lock_wr(c, req, req->engine_cbs->resume) :

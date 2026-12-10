@@ -666,6 +666,69 @@ void ocf_alock_unlock_one_wr(struct ocf_alock *alock,
 }
 
 /*
+ * Downgrade a write lock held by the caller to a read lock, then grant the
+ * queued readers that follow, up to the first writer, as an unlock does. A
+ * holder that must keep the entry (e.g. a freshly mapped cache line, which
+ * eviction could take while idle) cannot release and relock instead.
+ */
+void ocf_alock_downgrade_one_wr(struct ocf_alock *alock,
+		const ocf_cache_line_t entry)
+{
+	uint32_t idx = _WAITERS_LIST_ITEM(entry);
+	struct ocf_alock_waiters_list *lst = &alock->waiters_lsts[idx];
+	struct ocf_alock_waiter *waiter;
+	struct list_head *iter, *next;
+	unsigned long flags = 0;
+
+	ocf_alock_waitlist_lock(alock, entry, flags);
+
+	ocf_alock_trylock_entry_wr2rd(alock, entry);
+
+	list_for_each_safe(iter, next, &lst->head) {
+		waiter = list_entry(iter, struct ocf_alock_waiter, item);
+
+		if (entry != waiter->entry)
+			continue;
+
+		if (waiter->rw != OCF_READ ||
+				!ocf_alock_trylock_entry_rd(alock, entry)) {
+			break;
+		}
+
+		list_del(iter);
+
+		ocf_alock_mark_index_locked(alock, waiter->req, waiter->idx, true);
+		ocf_alock_entry_locked(alock, waiter->req, waiter->cmpl);
+
+		env_allocator_del(alock->allocator, waiter);
+	}
+
+	ocf_alock_waitlist_unlock(alock, entry, flags);
+}
+
+/*
+ * True if the caller's read lock is the only holder of the entry and no one
+ * waits for it. Stable only while the caller also excludes new lookups of the
+ * entry (e.g. holds the hash bucket write lock of a cache line).
+ */
+bool ocf_alock_is_sole_reader(struct ocf_alock *alock,
+		const ocf_cache_line_t entry)
+{
+	unsigned long flags = 0;
+	bool sole;
+
+	ocf_alock_waitlist_lock(alock, entry, flags);
+
+	sole = env_atomic8_read(&alock->access[entry]) ==
+			OCF_CACHE_LINE_ACCESS_ONE_RD &&
+		ocf_alock_waitlist_is_empty_locked(alock, entry);
+
+	ocf_alock_waitlist_unlock(alock, entry, flags);
+
+	return sole;
+}
+
+/*
  * Safely remove cache entry lock waiter from waiting list.
  * Request can be assigned with lock asynchronously at any point of time,
  * so need to check lock state under a common lock.

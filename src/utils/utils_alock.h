@@ -49,6 +49,12 @@ bool ocf_alock_trylock_entry_wr(struct ocf_alock *alock,
 void ocf_alock_unlock_one_wr(struct ocf_alock *alock,
 		const ocf_cache_line_t entry_idx);
 
+void ocf_alock_downgrade_one_wr(struct ocf_alock *alock,
+		const ocf_cache_line_t entry);
+
+bool ocf_alock_is_sole_reader(struct ocf_alock *alock,
+		const ocf_cache_line_t entry);
+
 int ocf_alock_lock_rd(struct ocf_alock *alock,
 		struct ocf_request *req, ocf_req_async_lock_cb cmpl);
 

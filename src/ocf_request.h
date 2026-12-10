@@ -304,6 +304,10 @@ struct ocf_request {
 	uint8_t is_mngt : 1;
 	/* !< It's a management path request */
 
+	uint8_t shared_miss : 1;
+	/* !< Read miss holding its cache line locks shared, see
+	 * ocf_engine_shared_read_miss() */
+
 	/* The next two are deliberately not bit fields: they are written while
 	 * other completions of the same request may update the bit fields above,
 	 * and a lost update would silently disable the tracking. */
@@ -317,6 +321,10 @@ struct ocf_request {
 
 	uint64_t flush_skip_gen;
 	/* !< Core write generation covered by the current core flush */
+
+	uint32_t backfill_err_gen;
+	/* !< Cache backfill error generation at this shared miss's backfill
+	 * submit */
 
 	ocf_req_cache_mode_t cache_mode;
 
