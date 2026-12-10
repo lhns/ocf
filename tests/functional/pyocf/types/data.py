@@ -61,6 +61,8 @@ class Data:
 
     _instances_ = weakref.WeakValueDictionary()
     _ocf_instances_ = []
+    # Test hook: f(pages) -> True makes that OCF buffer allocation fail (NULL)
+    alloc_fail_hook = None
 
     def __init__(self, byte_count: int):
         self.size = int(byte_count)
@@ -118,6 +120,9 @@ class Data:
     @staticmethod
     @DataOps.ALLOC
     def _alloc(pages):
+        hook = Data.alloc_fail_hook
+        if hook is not None and hook(pages):
+            return None
         data = Data.pages(pages)
         Data._ocf_instances_.append(data)
 

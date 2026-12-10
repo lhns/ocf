@@ -97,11 +97,11 @@ def wait_for(pred, what="condition", timeout=10.0):
 class Req:
     """One asynchronous I/O through the core's exported volume"""
 
-    def __init__(self, rig, rw, addr, nbytes, data=None):
+    def __init__(self, rig, rw, addr, nbytes, data=None, io_class=0):
         self.rig, self.rw, self.addr, self.nbytes = rig, rw, addr, nbytes
         self.err = None
         self.ev = threading.Event()
-        io = rig.vol.new_io(rig.queue, addr, nbytes, rw, 0, 0)
+        io = rig.vol.new_io(rig.queue, addr, nbytes, rw, io_class, 0)
         self.buf = Data.from_bytes(data) if data is not None else Data(nbytes)
         io.set_data(self.buf)
         io.callback = self._cb
@@ -156,6 +156,7 @@ class Rig:
         self.mode = mode
         self.seed = seed
         self.core_size = int(core_size)
+        self.stopped = False
         self.reqs = []
         self.core_gate = GateVolume(RamVolume(core_size))
         self.cache_gate = GateVolume(RamVolume(cache_size))
@@ -177,19 +178,22 @@ class Rig:
 
     # --- plumbing
     def finish(self):
+        Data.alloc_fail_hook = None
         self.cache_gate.stop_holding()
         self.core_gate.stop_holding()
         self.cache_gate.release_all()
         self.core_gate.release_all()
+        if self.stopped:
+            return
         self.vol.close()
         self.cache.stop()
 
-    def read(self, addr, nbytes):
-        return Req(self, R, addr, nbytes)
+    def read(self, addr, nbytes, io_class=0):
+        return Req(self, R, addr, nbytes, io_class=io_class)
 
-    def write(self, addr, data):
+    def write(self, addr, data, io_class=0):
         self.shadow[addr:addr + len(data)] = data
-        return Req(self, W, addr, len(data), data)
+        return Req(self, W, addr, len(data), data, io_class=io_class)
 
     def sread(self, addr, nbytes):
         r = self.read(addr, nbytes).wait()
@@ -319,6 +323,10 @@ class Rig:
             # with no valid sector was refilled, not stuck
             assert sc["mapped_invalid"] == 0, "leftover line not refilled: %r" % sc
         return sc
+
+    def check_data_range(self, addr, got):
+        assert bytes(got) == bytes(self.shadow[addr:addr + len(got)]), \
+            "reload read at %d differs from the model" % addr
 
     def check_data(self, got, what="read back"):
         got = bytes(got)
@@ -1339,3 +1347,541 @@ def test_hit_class_count_cap(mkrig):
         r.expect(q.wait(30))
     r.settle()
     r.check()
+
+
+# ------------------------------------------------- round 4: restarts, allocation failure,
+# sequential layout, cache stop, wb cleaner, caps, multi-line deadlock stress
+
+MISS_CAP_N = 126   # shared-miss holders one line takes
+HIT_CAP_N = 127    # plain readers one line takes
+
+
+def hold_cache_all(r):
+    """Hold every cache data I/O, reads and writes"""
+    r.cache_gate.hold_when(lambda rw, a, n: a >= r.data_off)
+
+
+def test_shared_miss_restarts_on_repart(mkrig, mode):
+    """
+    M, a shared miss, queues behind a writer W of io class 1, which moves the line to
+    class 1 when it completes. M (class 0) is then granted a line in the wrong
+    partition: it must restart and take the exclusive lock (which moves the line back).
+    """
+    r = mkrig(mode=mode)
+    # class 1 writes through in both cache modes: W leaves nothing dirty, so the
+    # restart below can only be the partition move
+    r.cache.configure_partition(part_id=1, name="p1", max_size=100, priority=1,
+                                cache_mode=CacheMode.WT)
+    L = 40
+    base = L * LINE
+    r.expect(r.read(base, 8 * KiB).wait())               # line mapped in class 0, clean
+    r.settle()
+    r.core_gate.reset_log()
+    r.cache_gate.reset_log()
+    hold_cache_all(r)
+    h = r.read(base, 4 * KiB)                            # hit: holds the line, read in flight
+    (hh,) = wait_cache_reads_held(r, 1)
+    wdata = pattern(41, (base + 32 * KiB) // SEC, 4 * KiB // SEC)
+    w = r.write(base + 32 * KiB, wdata, io_class=1)
+    r.wait_lock_waiting(1)
+    r.hold_core_reads()
+    c0 = r.counters()
+    m = r.read(base + 16 * KiB, 8 * KiB)                 # class 0: no partition move needed yet
+    r.wait_lock_waiting(2)
+    assert r.counters()["locked"] == c0["locked"] + 1, "M did not take the shared lock"
+    r.cache_gate.release(hh)                             # H done: W is granted
+    h.wait()
+    (ww,) = r.wait_cache_held(1)
+    r.cache_gate.stop_holding()
+    r.cache_gate.release(ww)
+    w.wait()
+    (hm,) = r.wait_core_held(1)                          # M restarted, reading the core
+    assert not any(line_bits(r.cache, r.cline(L))[1]), "line dirty: not only the partition move"
+
+    assert r.counters()["restarted"] == c0["restarted"] + 1, r.counters()
+    assert r.lines_state(L)[1] == 0xFF, "restarted M must hold the line exclusively"
+    r.core_gate.stop_holding()
+    r.core_gate.release(hm)
+    m.wait()
+    r.settle()
+    assert w.err == 0
+    r.expect(h); r.expect(m)
+    assert r.cache.get_partition_info(1)["_curr_size"] == 0, "line left in class 1"
+    r.check()
+
+
+@pytest.mark.parametrize("order", ["co_holder_first", "no_buffer_first"])
+def test_backfill_without_buffer_keeps_co_holder_sectors(mkrig, mode, order):
+    """
+    A's backfill buffer allocation fails (req->data == NULL: no cache write is issued),
+    B, a co-holder on the same sectors, backfills fine. A must not purge the range:
+    B's sectors stay valid and the data is correct.
+    """
+    r = mkrig(mode=mode)
+    L = 42
+    base = L * LINE
+    off, a_bytes, b_bytes = 8 * KiB, 16 * KiB, 20 * KiB   # the sizes tell the buffers apart
+    fired = []
+
+    def hook(pages):
+        if pages == a_bytes // 4096 and not fired:
+            fired.append(pages)
+            return True
+        return False
+
+    r.hold_core_reads()
+    r.hold_backfill()
+    Data.alloc_fail_hook = hook
+    a = r.read(base + off, a_bytes)
+    (ha,) = r.wait_core_held(1)
+    assert fired, "the allocation failure was not injected"
+    Data.alloc_fail_hook = None
+    b = r.read(base + off, b_bytes)
+    held = r.wait_core_held(2)
+    hb = next(h for h in held if h.nbytes == b_bytes)
+    r.core_gate.stop_holding()
+    if order == "co_holder_first":
+        r.core_gate.release(hb)
+        (wb,) = r.wait_cache_held(1)
+        r.cache_gate.release(wb)
+        b.wait()
+        r.queue.settle()
+        r.core_gate.release(ha)                          # A: no buffer, no cache write
+        a.wait()
+    else:
+        r.core_gate.release(ha)
+        a.wait()
+        r.queue.settle()
+        r.core_gate.release(hb)
+        (wb,) = r.wait_cache_held(1)
+        r.cache_gate.release(wb)
+        b.wait()
+    r.cache_gate.stop_holding()
+    r.settle()
+    r.expect(a); r.expect(b)
+    assert r.cache_data_writes() == 1, "A issued a cache write without a buffer"
+    lc = r.cline(L)
+    assert lc >= 0
+    valid = line_bits(r.cache, lc)[0]
+    assert all(valid[16:56]), "co-holder's sectors were purged by the failed allocation"
+    c = r.counters()
+    assert c["gen_skipped"] == 0 and c["unmapped"] == 0, c
+    n0 = r.core_reads()
+    r.expect(r.read(base + off, b_bytes).wait())         # a hit
+    assert r.core_reads() == n0
+    r.check()
+
+
+@pytest.mark.parametrize("x_released", ["after_failure", "before_failure"])
+@pytest.mark.parametrize("layout", ["sequential", "coalesced"])
+def test_failed_wide_backfill_over_hit_line(mkrig, mode, layout, x_released):
+    """
+    M's backfill is one cache write over three physically contiguous lines whose
+    middle line L1 is fully valid (LOOKUP_HIT), so it rewrites L1 too. It fails and
+    scribbles all of them. X, a co-holder starting at L1, finds L1 a hit and writes only
+    L2's part; it succeeds. X must not mark L1 valid (it did not write it), and M's
+    purge covers L1: later reads return correct data.
+      sequential: L0 and L1 are valid in M's range, L2 is new: M takes the early
+        sequential branch of _ocf_backfill_do (all lines hit or inserted);
+      coalesced: L0 and L2 are partly valid (LOOKUP_HIT_INVALID): M takes the loop that
+        merges contiguous lines into one write, the middle hit line included.
+    """
+    r = mkrig(mode=mode)
+    L0, L1, L2 = 50, 51, 52
+    b0 = L0 * LINE
+    if layout == "sequential":
+        r.expect(r.read(b0, 2 * LINE).wait())            # L0, L1 mapped, contiguous
+    else:
+        r.expect(r.read(b0 + 48 * KiB, 16 * KiB + LINE + 16 * KiB).wait())  # L0..L2, partly
+    r.settle()
+    assert r.cline(L1) == r.cline(L0) + 1
+    start, nbytes = b0 + 32 * KiB, 2 * LINE              # L0 tail, all of L1, L2 head
+    x_start, x_bytes = (start, nbytes) if layout == "sequential" else (b0 + LINE, 96 * KiB)
+    r.core_gate.reset_log()
+    r.cache_gate.reset_log()
+    r.hold_core_reads()
+    r.hold_backfill()
+    m = r.read(start, nbytes)
+    (hm,) = r.wait_core_held(1)
+    assert r.cline(L2) == r.cline(L1) + 1, "L2 not contiguous"
+    x = r.read(x_start, x_bytes)
+    held = r.wait_core_held(2)
+    hx = next(h for h in held if h is not hm)
+    r.core_gate.stop_holding()
+    r.core_gate.release(hm)
+    (wm,) = r.wait_cache_held(1)
+    assert wm.nbytes == nbytes, "M's backfill is not one wide write over L1: %r" % wm
+    if x_released == "before_failure":
+        r.core_gate.release(hx)
+        wx, = [h for h in r.wait_cache_held(2) if h is not wm]
+        assert wx.nbytes == 32 * KiB, "X must write only L2's part: %r" % wx
+        r.cache_gate.release(wm, error=True)             # scribbles L0 tail, L1, L2 head
+        m.wait()
+        r.queue.settle()
+        r.cache_gate.release(wx)
+    else:
+        r.cache_gate.release(wm, error=True)
+        m.wait()
+        lc1 = r.cline(L1)
+        # M's purge runs on the queue: the valid L1 it rewrote is invalid again
+        wait_for(lambda: not any(line_bits(r.cache, lc1)[0]), "M's purge")
+        r.core_gate.release(hx)
+        (wx,) = r.wait_cache_held(1)
+        assert wx.nbytes == 32 * KiB, "X must write only L2's part: %r" % wx
+        r.cache_gate.release(wx)
+    x.wait()
+    r.cache_gate.stop_holding()
+    r.settle()
+    r.expect(m); r.expect(x)
+    c = r.counters()
+    assert c["gen_skipped"] == (1 if x_released == "before_failure" else 0), c
+    # the scribbled lines are not valid garbage: a read returns the core's data
+    for a, n in ((b0, 2 * LINE), (start, nbytes), (L1 * LINE, LINE)):
+        r.expect(r.read(a, n).wait())
+    r.check(leak_lines_ok=True)
+
+
+@pytest.mark.parametrize("release", ["during_stop", "before_stop"])
+def test_cache_stop_with_shared_misses_mid_backfill(mkrig, mode, release):
+    """
+    Shared misses on one line have read the core and wait for their cache writes (held
+    by the gate); a writer and a hit queue behind them. Stop the cache: it must not
+    hang once the writes complete, and a reload sees consistent data and idle locks.
+    """
+    r = mkrig(mode=mode)
+    L = 53
+    base = L * LINE
+    r.hold_core_reads()
+    r.hold_backfill()
+    ms = [r.read(base + 8 * KiB + k * 4 * KiB, 8 * KiB) for k in range(4)]
+    held = r.wait_core_held(4)
+    r.core_gate.stop_holding()
+    r.core_gate.release_all()
+    r.wait_cache_held(4)                                 # backfills in flight
+    wdata = pattern(54, (base + 48 * KiB) // SEC, 4 * KiB // SEC)
+    w = r.write(base + 48 * KiB, wdata)
+    q = r.read(base + 8 * KiB, 4 * KiB)
+    r.wait_lock_waiting(2)
+    err = []
+
+    def stop():
+        try:
+            r.cache.stop()
+        except Exception as e:  # noqa
+            err.append(e)
+
+    r.stopped = True
+    if release == "before_stop":
+        r.cache_gate.stop_holding()
+        r.cache_gate.release_all()
+    t = threading.Thread(target=stop)
+    t.start()
+    if release == "during_stop":
+        time.sleep(0.3)
+        assert t.is_alive(), "stop finished with backfills still held"
+        r.cache_gate.stop_holding()
+    end = time.time() + 30
+    while t.is_alive() and time.time() < end:
+        r.cache_gate.release_all()
+        r.core_gate.release_all()
+        t.join(0.01)
+    assert not t.is_alive(), "cache stop hung with shared misses mid-backfill"
+    assert not err, err
+    for rq in ms + [w, q]:
+        rq.wait(10)
+    r.vol.close()
+    # reload: the metadata is consistent, locks are idle, data is right
+    cache2 = Cache.load_from_device(r.cache_gate, open_cores=False)
+    try:
+        core2 = Core.using_device(r.core_gate)
+        cache2.add_core(core2, try_add=True)
+        core2.set_seq_cut_off_policy(SeqCutOffPolicy.NEVER)
+        vol2 = CoreVolume(core2)
+        vol2.open()
+        q2 = cache2.get_default_queue()
+        for a in range(0, r.core_size, 256 * KiB):
+            d = Data(256 * KiB)
+            vol2.sync_io(q2, a, d, R)
+            r.check_data_range(a, d.get_bytes())
+        sc = scan_lines(cache2, core2)
+        assert sc["busy"] == 0 and sc["waiters"] == 0, sc
+        vol2.close()
+    finally:
+        cache2.stop()
+
+
+def _flush_in_thread(r, box):
+    def run():
+        try:
+            r.cache.flush()
+        except Exception as e:  # noqa
+            box.append(e)
+
+    t = threading.Thread(target=run)
+    t.start()
+    return t
+
+
+def test_wb_dirty_neighbour_goes_exclusive(mkrig):
+    """Misses whose range has a dirty line take it exclusively, one at a time; clean ones share"""
+    r = mkrig(mode=CacheMode.WB)
+    L0, L1 = 60, 61
+    b0 = L0 * LINE
+    r.expect(r.read(b0, 8 * KiB).wait())                    # L0 clean
+    r.swrite(b0 + LINE, pattern(61, (b0 + LINE) // SEC, 4 * KiB // SEC))   # L1 dirty
+    r.settle()
+    # misses on the clean line alone share it
+    r.hold_core_reads()
+    c0 = r.counters()
+    clean = [r.read(b0 + 16 * KiB + k * 8 * KiB, 8 * KiB) for k in range(2)]
+    r.wait_core_held(2)
+    assert r.counters()["locked"] == c0["locked"] + 2
+    r.drain()
+    # misses spanning the dirty neighbour are exclusive: one core read at a time
+    r.core_gate.reset_log()
+    r.core_gate.hold_when(lambda rw, a, n: True)            # also the cleaning write: the line stays dirty
+    c1 = r.counters()
+    span = [r.read(b0 + 40 * KiB + k * 8 * KiB, LINE) for k in range(2)]
+    r.core_gate.wait_held(1)
+    r.wait_lock_waiting(1)
+    time.sleep(0.2)
+    assert len(r.core_gate.held) == 1, "misses over a dirty line ran in parallel"
+    assert r.counters()["locked"] == c1["locked"], "dirty range took the shared lock"
+    r.drain()
+    assert r.core_gate.max_held == 1, r.core_gate.max_held
+    for q in clean + span:
+        r.expect(q)
+    r.check()                                               # flushes: core has the dirty data
+
+
+def test_wb_dirty_restart_while_flush_runs(mkrig):
+    """
+    M queues shared behind a writer W; W dirties the line and a flush starts, then M
+    is granted, finds the line dirty and restarts. Flush and M race for the line.
+    """
+    r = mkrig(mode=CacheMode.WB)
+    L = 62
+    base = L * LINE
+    r.expect(r.read(base, 8 * KiB).wait())
+    r.settle()
+    r.hold_backfill()
+    wdata = pattern(62, (base + 32 * KiB) // SEC, 4 * KiB // SEC)
+    w = r.write(base + 32 * KiB, wdata)
+    (ww,) = r.wait_cache_held(1)
+    m = r.read(base + 16 * KiB, 8 * KiB)
+    r.wait_lock_waiting(1)
+    r.hold_core_reads()
+    r.cache_gate.stop_holding()
+    box = []
+    r.cache_gate.release(ww)                                # W completes, the line is dirty
+    w.wait()
+    t = _flush_in_thread(r, box)
+    # M restarts (dirty) and flush wants the line too: both must get through
+    end = time.time() + 20
+    while not m.done and time.time() < end:
+        for h in r.core_held():
+            r.core_gate.release(h)
+        time.sleep(0.002)
+    r.core_gate.stop_holding()
+    r.core_gate.release_all()
+    m.wait()
+    t.join(30)
+    assert not t.is_alive(), "flush hung"
+    assert not box, box
+    r.settle()
+    assert r.counters()["restarted"] >= 1, r.counters()
+    r.expect(m)
+    assert r.read(base + 32 * KiB, 4 * KiB).wait().data() == wdata
+    r.check()
+
+
+@pytest.mark.parametrize("seed", [3, 4])
+def test_wb_flush_races_shared_misses(mkrig, seed):
+    """Rounds of dirtying some lines, then misses over the same lines while a flush runs"""
+    rnd = random.Random(seed)
+    r = mkrig(mode=CacheMode.WB, core_size=Size.from_MiB(16), cache_size=CACHE_FULL, seed=seed)
+    NL = 4
+    SPAN = NL * LINE
+    deadline = time.time() + 70
+    for rnd_no in range(25):
+        assert time.time() < deadline, "out of time"
+        win = rnd.randrange(0, 200) * LINE
+        written = []
+        for _ in range(rnd.randrange(1, 4)):                # dirty sectors in random lines
+            a = win + rnd.randrange(0, SPAN // (4 * KiB)) * 4 * KiB
+            n = min(rnd.randrange(1, 5) * 4 * KiB, win + SPAN - a)
+            if any(a < b + m and b < a + n for b, m in written):
+                continue
+            written.append((a, n))
+            r.swrite(a, pattern(rnd.randrange(1, 1 << 20), a // SEC, n // SEC))
+        r.hold_core_reads()
+        reads = []
+        for _ in range(rnd.randrange(4, 8)):
+            a = win + rnd.randrange(0, SPAN // (4 * KiB)) * 4 * KiB
+            n = min(rnd.choice([8 * KiB, 40 * KiB, 80 * KiB]), win + SPAN - a)
+            if not any(a < b + m and b < a + n for b, m in written):
+                reads.append(r.read(a, n))
+        box = []
+        t = _flush_in_thread(r, box)
+        end = time.time() + 30
+        while not all(q.done for q in reads):
+            assert time.time() < end, "round %d hung" % rnd_no
+            held = r.core_held()
+            if held:
+                r.core_gate.release(rnd.choice(held))
+            else:
+                time.sleep(0.001)
+        r.core_gate.stop_holding()
+        r.core_gate.release_all()
+        t.join(30)
+        assert not t.is_alive(), "flush hung in round %d" % rnd_no
+        assert not box, box
+        r.settle()
+        for q in reads:
+            r.expect(q)
+    r.check()
+    c = r.counters()
+    print("wb flush stress counters", c)
+    assert c["locked"] > 20, c
+
+
+def _wave_reads(r, base, off, step, count, span=4 * KiB):
+    return [r.read(base + off + (k % step) * span, span) for k in range(count)]
+
+
+def test_cap_misses_interleaved_with_writers(mkrig, mode):
+    """More shared misses than the class holds on one hot line, with writers between"""
+    r = mkrig(mode=mode)
+    L = 43
+    base = L * LINE
+    N = 140
+    r.hold_core_reads()
+    wave1 = _wave_reads(r, base, 0, 8, N)
+    r.wait_core_held(MISS_CAP_N, timeout=60)
+    r.wait_lock_waiting(N - MISS_CAP_N, timeout=60)
+    assert r.lines_state(L)[1] == 0xFE
+    w1 = r.write(base + 48 * KiB, pattern(1, (base + 48 * KiB) // SEC, 4 * KiB // SEC))
+    wave2 = _wave_reads(r, base, 32 * KiB, 4, N)          # queue behind w1
+    r.wait_lock_waiting(N - MISS_CAP_N + 1 + N, timeout=60)
+    assert len(r.core_held()) == MISS_CAP_N, "a miss joined past the queued writer"
+    w2 = r.write(base + 56 * KiB, pattern(2, (base + 56 * KiB) // SEC, 4 * KiB // SEC))
+    wave3 = _wave_reads(r, base, 16 * KiB, 4, N)
+    r.drain(timeout=80)
+    assert w1.err == 0 and w2.err == 0
+    for q in wave1 + wave2 + wave3:
+        r.expect(q)
+    r.check()
+
+
+def test_cap_hits_interleaved_with_writers(mkrig, mode):
+    """More hits than the reader count holds on one hot line, with writers between"""
+    r = mkrig(mode=mode)
+    L = 44
+    base = L * LINE
+    r.expect(r.read(base, 32 * KiB).wait())
+    r.settle()
+    N = 140
+    hold_cache_reads(r)
+    wave1 = _wave_reads(r, base, 0, 8, N)
+    wait_cache_reads_held(r, HIT_CAP_N)
+    r.wait_lock_waiting(N - HIT_CAP_N, timeout=60)
+    assert r.lines_state(L)[1] == 0x7F
+    w1 = r.write(base + 48 * KiB, pattern(3, (base + 48 * KiB) // SEC, 4 * KiB // SEC))
+    wave2 = _wave_reads(r, base, 0, 8, N)
+    r.wait_lock_waiting(N - HIT_CAP_N + 1 + N, timeout=60)
+    assert len(r.cache_gate.held_ios(lambda rw, a, n: rw == R)) == HIT_CAP_N
+    r.drain(timeout=80)
+    assert w1.err == 0
+    for q in wave1 + wave2:
+        r.expect(q)
+    r.check()
+
+
+def test_cap_mixed_classes_waves(mkrig, mode):
+    """Waves of shared misses, hits, a writer and shared misses again, each over a class cap"""
+    r = mkrig(mode=mode)
+    L = 45
+    base = L * LINE
+    r.expect(r.read(base + 16 * KiB, 8 * KiB).wait())       # sectors 16..24 KiB valid
+    r.settle()
+    N = 130
+    r.hold_core_reads()
+    hold_cache_reads(r)
+    m1 = _wave_reads(r, base, 32 * KiB, 4, N)
+    r.wait_core_held(MISS_CAP_N, timeout=60)
+    hits = [r.read(base + 16 * KiB + (k % 2) * 4 * KiB, 4 * KiB) for k in range(N)]
+    w = r.write(base + 56 * KiB, pattern(5, (base + 56 * KiB) // SEC, 4 * KiB // SEC))
+    m2 = _wave_reads(r, base, 40 * KiB, 4, N)
+    r.wait_lock_waiting(N - MISS_CAP_N + N + 1 + N, timeout=60)
+    assert len(r.core_held()) == MISS_CAP_N
+    r.drain(timeout=80)
+    assert w.err == 0
+    for q in m1 + hits + m2:
+        r.expect(q)
+    r.check()
+
+
+@pytest.mark.parametrize("seed", [11, 12])
+def test_multi_line_overlap_stress(mkrig, mode, seed):
+    """
+    Overlapping multi-line shared misses and multi-line writers in random order and
+    sizes over a few lines, released in random order, under a wall-clock limit. Writers
+    cover sectors no other request touches, but share lines with the misses.
+    """
+    rnd = random.Random(seed * 100 + (1 if mode == CacheMode.WB else 0))
+    r = mkrig(mode=mode, core_size=Size.from_MiB(16), cache_size=CACHE_FULL, seed=seed)
+    NL = 5
+    SPAN = NL * LINE
+    deadline = time.time() + 70
+    total = 0
+    for batch in range(60):
+        assert time.time() < deadline, "stress ran out of wall-clock time (hang?)"
+        win = rnd.randrange(0, 256 - NL) * LINE
+        r.core_gate.hold_when(lambda rw, a, n: rw == R and rnd.random() < 0.85)
+        if rnd.random() < 0.5:
+            r.hold_backfill()
+        taken = []
+
+        def free(a, n):
+            return not any(a < b + m and b < a + n for b, m in taken)
+
+        batch_reqs = []
+        for _ in range(rnd.randrange(1, 4)):
+            a = win + rnd.randrange(0, SPAN // (4 * KiB)) * 4 * KiB
+            n = min(rnd.choice([4 * KiB, 8 * KiB, LINE + 4 * KiB, 2 * LINE + 8 * KiB, 3 * LINE]),
+                    win + SPAN - a)
+            if free(a, n):
+                taken.append((a, n))
+                batch_reqs.append(r.write(a, pattern(rnd.randrange(1, 1 << 20), a // SEC, n // SEC)))
+        for _ in range(rnd.randrange(6, 12)):
+            a = win + rnd.randrange(0, SPAN // (4 * KiB)) * 4 * KiB
+            n = min(rnd.choice([8 * KiB, 40 * KiB, LINE + 8 * KiB, 2 * LINE + 8 * KiB, 3 * LINE]),
+                    win + SPAN - a)
+            if free(a, n):
+                batch_reqs.append(r.read(a, n))
+        total += len(batch_reqs)
+        end = time.time() + 30
+        while not all(q.done for q in batch_reqs):
+            assert time.time() < end, "stress batch %d hung" % batch
+            held = [(r.core_gate, h) for h in r.core_held()] + \
+                   [(r.cache_gate, h) for h in r.held_cache()]
+            if not held:
+                time.sleep(0.001)
+                continue
+            g, h = rnd.choice(held)
+            g.release(h)
+        r.core_gate.stop_holding()
+        r.cache_gate.stop_holding()
+        r.core_gate.release_all()
+        r.cache_gate.release_all()
+        r.settle()
+        for q in batch_reqs:
+            assert q.err == 0
+            if q.rw == R:
+                r.expect(q)
+        if batch % 20 == 19:
+            r.check(flush=False)
+    r.check()
+    c = r.counters()
+    print("multi-line stress counters", total, c)
+    assert c["locked"] > 50, c
