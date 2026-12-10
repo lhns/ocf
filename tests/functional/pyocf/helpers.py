@@ -4,7 +4,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 #
-from ctypes import c_bool, c_int, c_int64, c_uint16, c_uint32, c_uint64, c_void_p
+from ctypes import (
+    Structure,
+    byref,
+    c_bool,
+    c_int,
+    c_int64,
+    c_uint8,
+    c_uint16,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+)
 
 from .ocf import OcfLib
 
@@ -83,6 +94,38 @@ def lookup_cline(cache, core, core_line):
     return int(OcfLib.getInstance().ocf_test_lookup_cline(cache, core.get_id(), core_line))
 
 
+class TestScan(Structure):
+    _fields_ = [
+        ("lines", c_uint32),
+        ("busy", c_uint32),
+        ("waiters", c_uint32),
+        ("mapped", c_uint32),
+        ("mapped_invalid", c_uint32),
+        ("mapped_valid", c_uint32),
+        ("mapped_dirty", c_uint32),
+    ]
+
+
+def scan_lines(cache, core):
+    """Line lock and mapping summary of the whole cache, see eviction_helpers.c"""
+    out = TestScan()
+    OcfLib.getInstance().ocf_test_scan_lines(cache, core.get_id(), byref(out))
+    return {n: getattr(out, n) for n, _ in out._fields_}
+
+
+def cline_lock_state(cache, line):
+    """Raw lock byte: 0 idle, 1-254 readers, 255 writer"""
+    return int(OcfLib.getInstance().ocf_test_cline_lock_state(cache, line))
+
+
+def line_bits(cache, line):
+    """(valid, dirty): per-sector lists of 0/1 for a cache line"""
+    valid = (c_uint8 * 256)()
+    dirty = (c_uint8 * 256)()
+    n = OcfLib.getInstance().ocf_test_line_bits(cache, line, valid, dirty)
+    return list(valid[:n]), list(dirty[:n])
+
+
 def lru_list_of(line):
     return int(OcfLib.getInstance().ocf_test_lru_list_of(line))
 
@@ -100,6 +143,9 @@ for name, res, args in [
     ("ocf_test_cline_hot", c_bool, [c_void_p, c_uint32]),
     ("ocf_test_cline_lock_waiting", c_uint32, [c_void_p]),
     ("ocf_test_lookup_cline", c_int64, [c_void_p, c_uint16, c_uint64]),
+    ("ocf_test_scan_lines", None, [c_void_p, c_uint16, c_void_p]),
+    ("ocf_test_cline_lock_state", c_int, [c_void_p, c_uint32]),
+    ("ocf_test_line_bits", c_int, [c_void_p, c_uint32, c_void_p, c_void_p]),
     ("ocf_test_lru_list_of", c_uint32, [c_uint32]),
     ("ocf_test_part_max_size", c_uint32, [c_void_p, c_uint16]),
 ]:
