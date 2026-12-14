@@ -33,9 +33,23 @@
 #define OCF_DEBUG_CACHE(cache, format, ...)
 #endif
 
+/*
+ * Entry state, one byte: IDLE, WR, or a count of readers of one class. Plain
+ * readers (OCF_READ) count 0x01-0x7f. Shared-miss holders (OCF_ALOCK_RD_MISS)
+ * set the 0x80 flag and count 0x81-0xfe: they share with each other but not
+ * with plain readers, so a cache hit never reads sectors a shared backfill may
+ * be rewriting. A reader that would overflow its class count waits.
+ *
+ * Only idle -> held transitions happen without the entry's waiters list lock
+ * (lock fast paths, cmpxchg from IDLE). Every change of a held entry happens
+ * under that lock.
+ */
 #define OCF_CACHE_LINE_ACCESS_WR	((unsigned char)(-1))
 #define OCF_CACHE_LINE_ACCESS_IDLE	0
 #define OCF_CACHE_LINE_ACCESS_ONE_RD	1
+#define OCF_CACHE_LINE_ACCESS_RD_MISS	0x80
+#define OCF_CACHE_LINE_ACCESS_ONE_RD_MISS \
+	(OCF_CACHE_LINE_ACCESS_RD_MISS | OCF_CACHE_LINE_ACCESS_ONE_RD)
 
 #define _WAITERS_LIST_SIZE	(16UL * MiB)
 #define _WAITERS_LIST_ENTRIES \
@@ -271,103 +285,109 @@ static inline void ocf_alock_waitlist_add(struct ocf_alock *alock,
 	} while (0)
 
 
-bool ocf_alock_trylock_entry_wr(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
+/* State of an idle entry once a holder of @mode takes it */
+static inline uint8_t ocf_alock_first_state(int mode)
+{
+	switch (mode) {
+	case OCF_WRITE:
+		return OCF_CACHE_LINE_ACCESS_WR;
+	case OCF_READ:
+		return OCF_CACHE_LINE_ACCESS_ONE_RD;
+	case OCF_ALOCK_RD_MISS:
+		return OCF_CACHE_LINE_ACCESS_ONE_RD_MISS;
+	default:
+		ENV_BUG();
+		return OCF_CACHE_LINE_ACCESS_IDLE;
+	}
+}
+
+/* State once one more holder of @mode joins state @v; IDLE if it cannot
+ * (exclusive, other class, or the class count is full) */
+static inline uint8_t ocf_alock_join_state(uint8_t v, int mode)
+{
+	uint8_t cls = (mode == OCF_ALOCK_RD_MISS) ?
+			OCF_CACHE_LINE_ACCESS_RD_MISS : 0;
+
+	if (v == OCF_CACHE_LINE_ACCESS_IDLE)
+		return ocf_alock_first_state(mode);
+
+	if (mode == OCF_WRITE || v == OCF_CACHE_LINE_ACCESS_WR ||
+			(v & OCF_CACHE_LINE_ACCESS_RD_MISS) != cls) {
+		return OCF_CACHE_LINE_ACCESS_IDLE;
+	}
+
+	v++;
+	if (v == OCF_CACHE_LINE_ACCESS_WR ||
+			(v & OCF_CACHE_LINE_ACCESS_RD_MISS) != cls) {
+		return OCF_CACHE_LINE_ACCESS_IDLE;
+	}
+
+	return v;
+}
+
+/* State once one holder leaves state @v */
+static inline uint8_t ocf_alock_release_state(uint8_t v)
+{
+	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_IDLE);
+	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_RD_MISS);
+
+	if (v == OCF_CACHE_LINE_ACCESS_WR ||
+			v == OCF_CACHE_LINE_ACCESS_ONE_RD ||
+			v == OCF_CACHE_LINE_ACCESS_ONE_RD_MISS) {
+		return OCF_CACHE_LINE_ACCESS_IDLE;
+	}
+
+	return v - 1;
+}
+
+static inline bool ocf_alock_trylock_entry_idle(struct ocf_alock *alock,
+		ocf_cache_line_t entry, int mode)
 {
 	env_atomic8 *access = &alock->access[entry];
 	uint8_t prev = env_atomic8_cmpxchg(access, OCF_CACHE_LINE_ACCESS_IDLE,
-			OCF_CACHE_LINE_ACCESS_WR);
+			ocf_alock_first_state(mode));
 
 	return prev == OCF_CACHE_LINE_ACCESS_IDLE;
+}
+
+bool ocf_alock_trylock_entry_wr(struct ocf_alock *alock,
+		ocf_cache_line_t entry)
+{
+	return ocf_alock_trylock_entry_idle(alock, entry, OCF_WRITE);
 }
 
 bool ocf_alock_trylock_entry_rd_idle(struct ocf_alock *alock,
 		ocf_cache_line_t entry)
 {
-	env_atomic8 *access = &alock->access[entry];
-	uint8_t prev = env_atomic8_cmpxchg(access, OCF_CACHE_LINE_ACCESS_IDLE,
-			OCF_CACHE_LINE_ACCESS_ONE_RD);
-
-	return (prev == OCF_CACHE_LINE_ACCESS_IDLE);
+	return ocf_alock_trylock_entry_idle(alock, entry, OCF_READ);
 }
 
-static inline bool ocf_alock_trylock_entry_rd(struct ocf_alock *alock,
+bool ocf_alock_trylock_entry_rd_miss_idle(struct ocf_alock *alock,
 		ocf_cache_line_t entry)
 {
-	env_atomic8 *access = &alock->access[entry];
-
-	return !!env_atomic8_add_unless(access, 1, OCF_CACHE_LINE_ACCESS_WR);
+	return ocf_alock_trylock_entry_idle(alock, entry, OCF_ALOCK_RD_MISS);
 }
 
-static inline void ocf_alock_unlock_entry_wr(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
-{
-	env_atomic8 *access = &alock->access[entry];
-
-	ENV_BUG_ON(env_atomic8_read(access) != OCF_CACHE_LINE_ACCESS_WR);
-	env_atomic8_set(access, OCF_CACHE_LINE_ACCESS_IDLE);
-}
-
-static inline void ocf_alock_unlock_entry_rd(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
-{
-	env_atomic8 *access = &alock->access[entry];
-
-	uint8_t v = env_atomic8_read(access);
-
-	ENV_BUG_ON(v == 0);
-	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_WR);
-	env_atomic8_dec(access);
-}
-
-static inline bool ocf_alock_trylock_entry_wr2wr(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
+/* Join the current holders in @mode if compatible. Caller holds the entry's
+ * waiters list lock; cmpxchg because a fast path may take an idle entry. */
+static inline bool ocf_alock_trylock_entry_join(struct ocf_alock *alock,
+		ocf_cache_line_t entry, int mode)
 {
 	env_atomic8 *access = &alock->access[entry];
 	uint8_t v = env_atomic8_read(access);
+	uint8_t n, prev;
 
-	ENV_BUG_ON(v != OCF_CACHE_LINE_ACCESS_WR);
-	return true;
-}
+	for (;;) {
+		n = ocf_alock_join_state(v, mode);
+		if (n == OCF_CACHE_LINE_ACCESS_IDLE)
+			return false;
 
-static inline bool ocf_alock_trylock_entry_wr2rd(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
-{
-	env_atomic8 *access = &alock->access[entry];
-	uint8_t v = env_atomic8_read(access);
+		prev = env_atomic8_cmpxchg(access, v, n);
+		if (prev == v)
+			return true;
 
-	ENV_BUG_ON(v != OCF_CACHE_LINE_ACCESS_WR);
-	env_atomic8_set(access, OCF_CACHE_LINE_ACCESS_ONE_RD);
-	return true;
-}
-
-static inline bool ocf_alock_trylock_entry_rd2wr(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
-{
-	env_atomic8 *access = &alock->access[entry];
-
-	uint8_t v = env_atomic8_read(access);
-
-	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_IDLE);
-	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_WR);
-
-	v = env_atomic8_cmpxchg(access, OCF_CACHE_LINE_ACCESS_ONE_RD,
-			OCF_CACHE_LINE_ACCESS_WR);
-
-	return (v == OCF_CACHE_LINE_ACCESS_ONE_RD);
-}
-
-static inline bool ocf_alock_trylock_entry_rd2rd(struct ocf_alock *alock,
-		ocf_cache_line_t entry)
-{
-	env_atomic8 *access = &alock->access[entry];
-
-	uint8_t v = env_atomic8_read(access);
-
-	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_IDLE);
-	ENV_BUG_ON(v == OCF_CACHE_LINE_ACCESS_WR);
-
-	return true;
+		v = prev;
+	}
 }
 
 static void ocf_alock_entry_locked(struct ocf_alock *alock,
@@ -382,66 +402,55 @@ static void ocf_alock_entry_locked(struct ocf_alock *alock,
 	}
 }
 
-bool ocf_alock_lock_one_wr(struct ocf_alock *alock,
-		const ocf_cache_line_t entry, ocf_req_async_lock_cb cmpl,
-		void *req, uint32_t idx)
+/*
+ * Set a held entry to @state, the caller's own change (release or downgrade)
+ * already applied, after granting the queued waiters it admits: in order,
+ * while each is compatible with the state so far, up to the first that is
+ * not. The entry stays held until the final state is stored, so no fast path
+ * can take it in between. Caller holds the entry's waiters list lock.
+ */
+static void ocf_alock_set_and_grant(struct ocf_alock *alock,
+		const ocf_cache_line_t entry, uint8_t state)
 {
+	uint32_t idx = _WAITERS_LIST_ITEM(entry);
+	struct ocf_alock_waiters_list *lst = &alock->waiters_lsts[idx];
 	struct ocf_alock_waiter *waiter;
-	bool waiting = false;
-	unsigned long flags = 0;
+	struct list_head *iter, *next;
+	struct list_head granted;
+	uint8_t n;
 
-	ENV_BUG_ON(!cmpl);
+	INIT_LIST_HEAD(&granted);
 
-	if (ocf_alock_trylock_entry_wr(alock, entry)) {
-		/* lock was not owned by anyone */
-		ocf_alock_mark_index_locked(alock, req, idx, true);
-		ocf_alock_entry_locked(alock, req, cmpl);
-		return true;
+	list_for_each_safe(iter, next, &lst->head) {
+		waiter = list_entry(iter, struct ocf_alock_waiter, item);
+
+		if (entry != waiter->entry)
+			continue;
+
+		n = ocf_alock_join_state(state, waiter->rw);
+		if (n == OCF_CACHE_LINE_ACCESS_IDLE)
+			break;
+
+		state = n;
+		list_move_tail(iter, &granted);
 	}
 
-	waiter = env_allocator_new(alock->allocator);
-	if (!waiter)
-		return false;
+	env_atomic8_set(&alock->access[entry], state);
 
-	ocf_alock_waitlist_lock(alock, entry, flags);
+	list_for_each_safe(iter, next, &granted) {
+		waiter = list_entry(iter, struct ocf_alock_waiter, item);
+		list_del(iter);
 
-	/* At the moment list is protected, double check if the cache entry is
-	 * unlocked
-	 */
-	if (ocf_alock_trylock_entry_wr(alock, entry))
-		goto unlock;
+		ocf_alock_mark_index_locked(alock, waiter->req, waiter->idx, true);
+		ocf_alock_entry_locked(alock, waiter->req, waiter->cmpl);
 
-	/* Setup waiters filed */
-	waiter->entry = entry;
-	waiter->req = req;
-	waiter->idx = idx;
-	waiter->cmpl = cmpl;
-	waiter->rw = OCF_WRITE;
-	INIT_LIST_HEAD(&waiter->item);
-
-	/* Add to waiters list */
-	ocf_alock_waitlist_add(alock, entry, waiter);
-	waiting = true;
-
-unlock:
-	ocf_alock_waitlist_unlock(alock, entry, flags);
-
-	if (!waiting) {
-		ocf_alock_mark_index_locked(alock, req, idx, true);
-		ocf_alock_entry_locked(alock, req, cmpl);
 		env_allocator_del(alock->allocator, waiter);
 	}
-
-	return true;
 }
 
-/*
- * Attempt to lock cache entry for read.
- * In case cache entry is locked,  attempt to add caller on wait list.
- */
-bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
-		const ocf_cache_line_t entry, ocf_req_async_lock_cb cmpl,
-		void *req, uint32_t idx)
+static bool ocf_alock_lock_one(struct ocf_alock *alock,
+		const ocf_cache_line_t entry, int mode,
+		ocf_req_async_lock_cb cmpl, void *req, uint32_t idx)
 {
 	struct ocf_alock_waiter *waiter;
 	bool waiting = false;
@@ -449,7 +458,7 @@ bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
 
 	ENV_BUG_ON(!cmpl);
 
-	if( ocf_alock_trylock_entry_rd_idle(alock, entry)) {
+	if (ocf_alock_trylock_entry_idle(alock, entry, mode)) {
 		/* lock was not owned by anyone */
 		ocf_alock_mark_index_locked(alock, req, idx, true);
 		ocf_alock_entry_locked(alock, req, cmpl);
@@ -460,17 +469,13 @@ bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
 	if (!waiter)
 		return false;
 
-	/* Lock waiters list */
 	ocf_alock_waitlist_lock(alock, entry, flags);
 
-	if (ocf_alock_waitlist_is_empty_locked(alock, entry)) {
-		/* No waiters at the moment */
-
-		/* Check if read lock can be obtained */
-		if (ocf_alock_trylock_entry_rd(alock, entry)) {
-			/* Cache entry locked */
-			goto unlock;
-		}
+	/* Join the holders only if no one waits: a queued writer or reader
+	 * of the other class goes first */
+	if (ocf_alock_waitlist_is_empty_locked(alock, entry) &&
+			ocf_alock_trylock_entry_join(alock, entry, mode)) {
+		goto unlock;
 	}
 
 	/* Setup waiters field */
@@ -478,7 +483,7 @@ bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
 	waiter->req = req;
 	waiter->idx = idx;
 	waiter->cmpl = cmpl;
-	waiter->rw = OCF_READ;
+	waiter->rw = mode;
 	INIT_LIST_HEAD(&waiter->item);
 
 	/* Add to waiters list */
@@ -497,72 +502,33 @@ unlock:
 	return true;
 }
 
+bool ocf_alock_lock_one_wr(struct ocf_alock *alock,
+		const ocf_cache_line_t entry, ocf_req_async_lock_cb cmpl,
+		void *req, uint32_t idx)
+{
+	return ocf_alock_lock_one(alock, entry, OCF_WRITE, cmpl, req, idx);
+}
+
 /*
- * Unlocks the given read lock. If any waiters are registered for the same
- * cacheline, one is awakened and the lock is either upgraded to a write lock
- * or kept as a readlock. If there are no waiters, it's just unlocked.
+ * Attempt to lock cache entry for read (@mode OCF_READ or OCF_ALOCK_RD_MISS).
+ * In case cache entry is locked,  attempt to add caller on wait list.
  */
-static inline void ocf_alock_unlock_one_rd_common(struct ocf_alock *alock,
+bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
+		const ocf_cache_line_t entry, int mode,
+		ocf_req_async_lock_cb cmpl, void *req, uint32_t idx)
+{
+	ENV_BUG_ON(mode == OCF_WRITE);
+
+	return ocf_alock_lock_one(alock, entry, mode, cmpl, req, idx);
+}
+
+/* Release one hold of any mode, then grant the waiters that state admits */
+static inline void ocf_alock_unlock_one_common(struct ocf_alock *alock,
 		const ocf_cache_line_t entry)
 {
-	bool locked = false;
-	bool exchanged = true;
+	uint8_t v = env_atomic8_read(&alock->access[entry]);
 
-	uint32_t idx = _WAITERS_LIST_ITEM(entry);
-	struct ocf_alock_waiters_list *lst = &alock->waiters_lsts[idx];
-	struct ocf_alock_waiter *waiter;
-
-	struct list_head *iter, *next;
-
-	/*
-	 * Lock exchange scenario
-	 * 1. RD -> IDLE
-	 * 2. RD -> RD
-	 * 3. RD -> WR
-	 */
-
-	/* Check is requested page is on the list */
-	list_for_each_safe(iter, next, &lst->head) {
-		waiter = list_entry(iter, struct ocf_alock_waiter, item);
-
-		if (entry != waiter->entry)
-			continue;
-
-		if (exchanged) {
-			if (waiter->rw == OCF_WRITE)
-				locked = ocf_alock_trylock_entry_rd2wr(alock, entry);
-			else if (waiter->rw == OCF_READ)
-				locked = ocf_alock_trylock_entry_rd2rd(alock, entry);
-			else
-				ENV_BUG();
-		} else {
-			if (waiter->rw == OCF_WRITE)
-				locked = ocf_alock_trylock_entry_wr(alock, entry);
-			else if (waiter->rw == OCF_READ)
-				locked = ocf_alock_trylock_entry_rd(alock, entry);
-			else
-				ENV_BUG();
-		}
-
-		if (locked) {
-			exchanged = false;
-			list_del(iter);
-
-			ocf_alock_mark_index_locked(alock, waiter->req, waiter->idx, true);
-			ocf_alock_entry_locked(alock, waiter->req, waiter->cmpl);
-
-			env_allocator_del(alock->allocator, waiter);
-		} else {
-			break;
-		}
-	}
-
-	if (exchanged) {
-		/* No exchange, no waiters on the list, unlock and return
-		 * WR -> IDLE
-		 */
-		ocf_alock_unlock_entry_rd(alock, entry);
-	}
+	ocf_alock_set_and_grant(alock, entry, ocf_alock_release_state(v));
 }
 
 bool ocf_alock_trylock_one_rd(struct ocf_alock *alock,
@@ -580,76 +546,10 @@ void ocf_alock_unlock_one_rd(struct ocf_alock *alock,
 
 	/* Lock waiters list */
 	ocf_alock_waitlist_lock(alock, entry, flags);
-	ocf_alock_unlock_one_rd_common(alock, entry);
+	ENV_BUG_ON(env_atomic8_read(&alock->access[entry]) ==
+			OCF_CACHE_LINE_ACCESS_WR);
+	ocf_alock_unlock_one_common(alock, entry);
 	ocf_alock_waitlist_unlock(alock, entry, flags);
-}
-
-/*
- * Unlocks the given write lock. If any waiters are registered for the same
- * cacheline, one is awakened and the lock is either downgraded to a readlock
- * or kept as a writelock. If there are no waiters, it's just unlocked.
- */
-static inline void ocf_alock_unlock_one_wr_common(struct ocf_alock *alock,
-		const ocf_cache_line_t entry)
-{
-	bool locked = false;
-	bool exchanged = true;
-
-	uint32_t idx = _WAITERS_LIST_ITEM(entry);
-	struct ocf_alock_waiters_list *lst = &alock->waiters_lsts[idx];
-	struct ocf_alock_waiter *waiter;
-
-	struct list_head *iter, *next;
-
-	/*
-	 * Lock exchange scenario
-	 * 1. WR -> IDLE
-	 * 2. WR -> RD
-	 * 3. WR -> WR
-	 */
-
-	/* Check is requested page is on the list */
-	list_for_each_safe(iter, next, &lst->head) {
-		waiter = list_entry(iter, struct ocf_alock_waiter, item);
-
-		if (entry != waiter->entry)
-			continue;
-
-		if (exchanged) {
-			if (waiter->rw == OCF_WRITE)
-				locked = ocf_alock_trylock_entry_wr2wr(alock, entry);
-			else if (waiter->rw == OCF_READ)
-				locked = ocf_alock_trylock_entry_wr2rd(alock, entry);
-			else
-				ENV_BUG();
-		} else {
-			if (waiter->rw == OCF_WRITE)
-				locked = ocf_alock_trylock_entry_wr(alock, entry);
-			else if (waiter->rw == OCF_READ)
-				locked = ocf_alock_trylock_entry_rd(alock, entry);
-			else
-				ENV_BUG();
-		}
-
-		if (locked) {
-			exchanged = false;
-			list_del(iter);
-
-			ocf_alock_mark_index_locked(alock, waiter->req, waiter->idx, true);
-			ocf_alock_entry_locked(alock, waiter->req, waiter->cmpl);
-
-			env_allocator_del(alock->allocator, waiter);
-		} else {
-			break;
-		}
-	}
-
-	if (exchanged) {
-		/* No exchange, no waiters on the list, unlock and return
-		 * WR -> IDLE
-		 */
-		ocf_alock_unlock_entry_wr(alock, entry);
-	}
 }
 
 void ocf_alock_unlock_one_wr(struct ocf_alock *alock,
@@ -661,8 +561,52 @@ void ocf_alock_unlock_one_wr(struct ocf_alock *alock,
 
 	/* Lock waiters list */
 	ocf_alock_waitlist_lock(alock, entry, flags);
-	ocf_alock_unlock_one_wr_common(alock, entry);
+	ENV_BUG_ON(env_atomic8_read(&alock->access[entry]) !=
+			OCF_CACHE_LINE_ACCESS_WR);
+	ocf_alock_unlock_one_common(alock, entry);
 	ocf_alock_waitlist_unlock(alock, entry, flags);
+}
+
+/*
+ * Downgrade a write lock held by the caller to a shared-miss hold, then grant
+ * the queued shared-miss waiters that follow, up to the first other waiter, as
+ * an unlock does. A holder that must keep the entry (e.g. a freshly mapped
+ * cache line, which eviction could take while idle) cannot release and relock
+ * instead.
+ */
+void ocf_alock_downgrade_one_wr_to_rd_miss(struct ocf_alock *alock,
+		const ocf_cache_line_t entry)
+{
+	unsigned long flags = 0;
+
+	ocf_alock_waitlist_lock(alock, entry, flags);
+	ENV_BUG_ON(env_atomic8_read(&alock->access[entry]) !=
+			OCF_CACHE_LINE_ACCESS_WR);
+	ocf_alock_set_and_grant(alock, entry,
+			OCF_CACHE_LINE_ACCESS_ONE_RD_MISS);
+	ocf_alock_waitlist_unlock(alock, entry, flags);
+}
+
+/*
+ * True if the caller's shared-miss hold is the only holder of the entry and no
+ * one waits for it. Stable only while the caller also excludes new lookups of
+ * the entry (e.g. holds the hash bucket write lock of a cache line).
+ */
+bool ocf_alock_is_sole_rd_miss(struct ocf_alock *alock,
+		const ocf_cache_line_t entry)
+{
+	unsigned long flags = 0;
+	bool sole;
+
+	ocf_alock_waitlist_lock(alock, entry, flags);
+
+	sole = env_atomic8_read(&alock->access[entry]) ==
+			OCF_CACHE_LINE_ACCESS_ONE_RD_MISS &&
+		ocf_alock_waitlist_is_empty_locked(alock, entry);
+
+	ocf_alock_waitlist_unlock(alock, entry, flags);
+
+	return sole;
 }
 
 /*
@@ -682,10 +626,7 @@ void ocf_alock_waitlist_remove_entry(struct ocf_alock *alock,
 	ocf_alock_waitlist_lock(alock, entry, flags);
 
 	if (ocf_alock_is_index_locked(alock, req, i)) {
-		if (rw == OCF_READ)
-			ocf_alock_unlock_one_rd_common(alock, entry);
-		else
-			ocf_alock_unlock_one_wr_common(alock, entry);
+		ocf_alock_unlock_one_common(alock, entry);
 		ocf_alock_mark_index_locked(alock, req, i, false);
 	} else {
 		list_for_each_safe(iter, next, &lst->head) {
@@ -706,16 +647,17 @@ static inline void update_deferred_flag(struct ocf_request *req, int lock)
 	req->is_deferred = (lock == OCF_LOCK_NOT_ACQUIRED);
 }
 
-int ocf_alock_lock_rd(struct ocf_alock *alock,
-		struct ocf_request *req, ocf_req_async_lock_cb cmpl)
+static int ocf_alock_lock(struct ocf_alock *alock,
+		struct ocf_request *req, int mode, ocf_req_async_lock_cb cmpl)
 {
 	int lock, status;
 	uint32_t to_lock;
 
 	ENV_BUG_ON(env_atomic_read(&req->lock_remaining));
-	req->alock_rw = OCF_READ;
+	/* Both reader classes unlock as readers */
+	req->alock_rw = (mode == OCF_WRITE) ? OCF_WRITE : OCF_READ;
 
-	lock = alock->cbs->lock_entries_fast(alock, req, OCF_READ);
+	lock = alock->cbs->lock_entries_fast(alock, req, mode);
 
 	if (lock != OCF_LOCK_ACQUIRED) {
 		env_mutex_lock(&alock->lock);
@@ -729,7 +671,7 @@ int ocf_alock_lock_rd(struct ocf_alock *alock,
 		env_atomic_set(&req->lock_remaining, to_lock);
 		env_atomic_inc(&req->lock_remaining);
 
-		status = alock->cbs->lock_entries_slow(alock, req, OCF_READ, cmpl);
+		status = alock->cbs->lock_entries_slow(alock, req, mode, cmpl);
 		if (!status) {
 			if (env_atomic_dec_return(&req->lock_remaining) == 0) {
 				lock = OCF_LOCK_ACQUIRED;
@@ -747,44 +689,22 @@ int ocf_alock_lock_rd(struct ocf_alock *alock,
 	return lock;
 }
 
+int ocf_alock_lock_rd(struct ocf_alock *alock,
+		struct ocf_request *req, ocf_req_async_lock_cb cmpl)
+{
+	return ocf_alock_lock(alock, req, OCF_READ, cmpl);
+}
+
+int ocf_alock_lock_rd_miss(struct ocf_alock *alock,
+		struct ocf_request *req, ocf_req_async_lock_cb cmpl)
+{
+	return ocf_alock_lock(alock, req, OCF_ALOCK_RD_MISS, cmpl);
+}
+
 int ocf_alock_lock_wr(struct ocf_alock *alock,
 		struct ocf_request *req, ocf_req_async_lock_cb cmpl)
 {
-	int lock, status;
-	uint32_t to_lock;
-
-	ENV_BUG_ON(env_atomic_read(&req->lock_remaining));
-	req->alock_rw = OCF_WRITE;
-	lock = alock->cbs->lock_entries_fast(alock, req, OCF_WRITE);
-
-	if (lock != OCF_LOCK_ACQUIRED) {
-		env_mutex_lock(&alock->lock);
-
-		ENV_BUG_ON(env_atomic_read(&req->lock_remaining));
-		ENV_BUG_ON(!cmpl);
-
-		to_lock = alock->cbs->get_entries_count(alock, req);
-
-		env_atomic_inc(&alock->waiting);
-		env_atomic_set(&req->lock_remaining, to_lock);
-		env_atomic_inc(&req->lock_remaining);
-
-		status = alock->cbs->lock_entries_slow(alock, req, OCF_WRITE, cmpl);
-		if (!status) {
-			if (env_atomic_dec_return(&req->lock_remaining) == 0) {
-				lock = OCF_LOCK_ACQUIRED;
-				env_atomic_dec(&alock->waiting);
-			}
-		} else {
-			env_atomic_set(&req->lock_remaining, 0);
-			env_atomic_dec(&alock->waiting);
-			lock = status;
-		}
-		env_mutex_unlock(&alock->lock);
-	}
-
-	update_deferred_flag(req, lock);
-	return lock;
+	return ocf_alock_lock(alock, req, OCF_WRITE, cmpl);
 }
 
 bool ocf_cache_line_is_used(struct ocf_alock *alock,

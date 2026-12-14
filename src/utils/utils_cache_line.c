@@ -104,6 +104,24 @@ void set_cache_line_invalid(struct ocf_cache *cache, uint8_t start_bit,
 			end_bit);
 }
 
+/* Clear valid bits like set_cache_line_invalid(), but never unmap the line:
+ * other holders of its shared lock may still backfill into it */
+void set_cache_line_invalid_keep_mapped(struct ocf_cache *cache,
+		uint8_t start_bit, uint8_t end_bit, struct ocf_request *req,
+		uint32_t map_idx)
+{
+	ocf_cache_line_t line = req->map[map_idx].coll_idx;
+	ocf_part_id_t part_id = ocf_metadata_get_partition_id(cache, line);
+	bool line_remains_valid;
+
+	if (metadata_clear_valid_sec_changed(cache, line, start_bit, end_bit,
+			&line_remains_valid)) {
+		env_atomic_dec(&req->core->runtime_meta->cached_clines);
+		env_atomic_dec(&req->core->runtime_meta->
+				part_counters[part_id].cached_clines);
+	}
+}
+
 void set_cache_line_available(struct ocf_cache *cache, ocf_cache_line_t line)
 {
 	ocf_lru_restore(cache, line);

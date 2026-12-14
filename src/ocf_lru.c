@@ -768,14 +768,21 @@ static void ocf_lru_invalidate(ocf_cache_t cache, ocf_cache_line_t cline,
 	ocf_core_id_t core_id, ocf_part_id_t part_id)
 {
 	ocf_core_t core;
+	bool was_valid;
 
 	ocf_metadata_start_collision_shared_access(
 			cache, cline);
-	metadata_clear_valid_sec(cache, cline, 0,
-			ocf_line_end_block(cache));
+	was_valid = metadata_clear_valid_sec_changed(cache, cline, 0,
+			ocf_line_end_block(cache), NULL);
 	ocf_metadata_remove_from_collision(cache, cline, part_id);
 	ocf_metadata_end_collision_shared_access(
 			cache, cline);
+
+	/* A mapped line with no valid sector (left by a failed request while
+	 * another waited on it, or never filled) was already uncounted when
+	 * it lost its last valid sector, or was never counted */
+	if (!was_valid)
+		return;
 
 	core = ocf_cache_get_core(cache, core_id);
 	env_atomic_dec(&core->runtime_meta->cached_clines);

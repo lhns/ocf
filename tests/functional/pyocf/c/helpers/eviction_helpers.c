@@ -122,3 +122,60 @@ uint32_t ocf_test_cline_lock_waiting(ocf_cache_t cache)
 {
 	return ocf_alock_waitlist_count(ocf_cache_line_concurrency(cache));
 }
+
+#include "../src/ocf/metadata/metadata_core.h"
+#include "../src/ocf/metadata/metadata_status.h"
+
+/* Raw lock byte of the line (0 idle, 1-254 readers, 255 writer), or -1 */
+int ocf_test_cline_lock_state(ocf_cache_t cache, uint32_t line)
+{
+	env_atomic8 *a = test_access(cache, line);
+
+	return a ? (int)env_atomic8_read(a) : -1;
+}
+
+void ocf_test_scan_lines(ocf_cache_t cache, ocf_core_id_t core_id,
+		struct ocf_test_scan *out)
+{
+	struct ocf_alock *c = ocf_cache_line_concurrency(cache);
+	uint32_t n = ocf_metadata_collision_table_entries(cache);
+	uint32_t line;
+
+	memset(out, 0, sizeof(*out));
+	out->lines = n;
+
+	for (line = 0; line < n; line++) {
+		ocf_core_id_t cid;
+		uint64_t core_line;
+		env_atomic8 *a = test_access(cache, line);
+
+		if (a && env_atomic8_read(a))
+			out->busy++;
+		if (ocf_cache_line_are_waiters(c, line))
+			out->waiters++;
+
+		ocf_metadata_get_core_info(cache, line, &cid, &core_line);
+		if (cid != core_id)
+			continue;
+
+		out->mapped++;
+		if (metadata_test_valid_any(cache, line))
+			out->mapped_valid++;
+		else
+			out->mapped_invalid++;
+		if (metadata_test_dirty(cache, line))
+			out->mapped_dirty++;
+	}
+}
+
+int ocf_test_line_bits(ocf_cache_t cache, uint32_t line, uint8_t *valid,
+		uint8_t *dirty)
+{
+	int i, n = ocf_line_end_block(cache) + 1;
+
+	for (i = 0; i < n; i++) {
+		valid[i] = metadata_test_valid_sec(cache, line, i, i);
+		dirty[i] = ocf_metadata_test_dirty(cache, line, i, i, true);
+	}
+	return n;
+}

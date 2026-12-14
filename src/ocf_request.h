@@ -318,6 +318,15 @@ struct ocf_request {
 	uint64_t flush_skip_gen;
 	/* !< Core write generation covered by the current core flush */
 
+	bool shared_miss;
+	/* !< Read miss holding its cache line locks shared, see
+	 * ocf_engine_shared_read_miss(). Not a bit field: cleared on the queue
+	 * thread by a restart. */
+
+	uint32_t backfill_err_gen;
+	/* !< Cache backfill error generation at this shared miss's backfill
+	 * submit */
+
 	ocf_req_cache_mode_t cache_mode;
 
 	ocf_queue_t io_queue;

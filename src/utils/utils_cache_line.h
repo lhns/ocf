@@ -104,6 +104,10 @@ void set_cache_line_available(struct ocf_cache *cache, ocf_cache_line_t line);
 void set_cache_line_invalid_no_flush(struct ocf_cache *cache, uint8_t start_bit,
 		uint8_t end_bit, ocf_cache_line_t line);
 
+void set_cache_line_invalid_keep_mapped(struct ocf_cache *cache,
+		uint8_t start_bit, uint8_t end_bit, struct ocf_request *req,
+		uint32_t map_idx);
+
 /**
  * @brief Set cache line valid
  *
