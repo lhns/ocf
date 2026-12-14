@@ -23,7 +23,6 @@ from ctypes import (
 )
 from enum import IntEnum, auto
 from datetime import timedelta
-import os
 import re
 
 from ..ocf import OcfLib
@@ -308,10 +307,6 @@ class Cache:
         if status:
             raise OcfError("Creating cache instance failed", status)
 
-        # test-only switch: run existing tests with the shared read-miss lock on
-        if os.environ.get("OCF_TEST_SHARED_READ_MISS_LOCK") == "1":
-            self.set_shared_read_miss_lock(True)
-
         if init_mngmt_queue:
             self.mngt_queue = Queue(
                 self, "mgmt-{}".format(self.get_name()), mngt=True
@@ -338,17 +333,11 @@ class Cache:
         )
         return bool(enabled.value), forwarded.value, skipped.value
 
-    def set_shared_read_miss_lock(self, enabled: bool):
-        self.owner.lib.ocf_cache_set_shared_read_miss_lock(self.cache_handle, enabled)
-
-    def get_shared_read_miss_lock(self):
-        """Returns (enabled, {locked, restarted, gen_skipped, unmapped})"""
-        enabled = c_bool()
+    def get_shared_read_miss_stats(self):
+        """Returns {locked, restarted, gen_skipped, unmapped}"""
         info = SharedReadMissInfo()
-        self.owner.lib.ocf_cache_get_shared_read_miss_lock(
-            self.cache_handle, byref(enabled), byref(info)
-        )
-        return bool(enabled.value), {n: getattr(info, n) for n, _ in info._fields_}
+        self.owner.lib.ocf_cache_get_shared_read_miss_stats(self.cache_handle, byref(info))
+        return {n: getattr(info, n) for n, _ in info._fields_}
 
     def set_fallback_pt_error_threshold(self, threshold):
         self.write_lock()
@@ -859,9 +848,6 @@ class Cache:
             self.device = None
             raise OcfError("Loading cache device failed", c.results["error"])
 
-        if os.environ.get("OCF_TEST_SHARED_READ_MISS_LOCK") == "1":
-            self.set_shared_read_miss_lock(True)
-
     @classmethod
     def load_standby_from_device(cls, device, owner=None, name="cache", cache_line_size=None):
         if owner is None:
@@ -1247,10 +1233,8 @@ lib.ocf_cache_set_flush_skip.argtypes = [c_void_p, c_bool]
 lib.ocf_cache_set_flush_skip.restype = None
 lib.ocf_cache_get_flush_skip.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p]
 lib.ocf_cache_get_flush_skip.restype = None
-lib.ocf_cache_set_shared_read_miss_lock.argtypes = [c_void_p, c_bool]
-lib.ocf_cache_set_shared_read_miss_lock.restype = None
-lib.ocf_cache_get_shared_read_miss_lock.argtypes = [c_void_p, c_void_p, c_void_p]
-lib.ocf_cache_get_shared_read_miss_lock.restype = None
+lib.ocf_cache_get_shared_read_miss_stats.argtypes = [c_void_p, c_void_p]
+lib.ocf_cache_get_shared_read_miss_stats.restype = None
 lib.ocf_mngt_cache_set_fallback_pt_error_threshold.argtypes = [c_void_p, c_uint32]
 lib.ocf_mngt_cache_set_fallback_pt_error_threshold.restype = c_int
 lib.ocf_cache_get_info.argtypes = [c_void_p, c_void_p]
