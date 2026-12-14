@@ -337,28 +337,19 @@ struct ocf_shared_read_miss_info {
 };
 
 /**
- * @brief Enable or disable the shared read-miss line lock (runtime only)
+ * @brief Get the shared read-miss lock counters
  *
- * When enabled, a read miss on cache lines that are mapped and clean takes
- * the line locks shared instead of exclusive, and a line it maps is
- * downgraded to shared before the core read. Concurrent misses on one line
- * then read the core in parallel. Writes, mapping, eviction, cleaning and
- * dirty lines stay exclusive. Never persisted: off after every cache start
- * or load.
- *
- * @param[in] cache Cache object
- * @param[in] enabled New state
- */
-void ocf_cache_set_shared_read_miss_lock(ocf_cache_t cache, bool enabled);
-
-/**
- * @brief Get the shared read-miss lock state and counters
+ * A read miss on cache lines that are mapped and clean takes the line locks
+ * shared (shared with other such misses, exclusive against hits and
+ * writers), and a line it maps is downgraded to shared before the core read.
+ * Concurrent misses on one line then read the core in parallel. Writes,
+ * mapping, eviction, cleaning, dirty lines and atomic cache volumes stay
+ * exclusive.
  *
  * @param[in] cache Cache object
- * @param[out] enabled Switch state (optional)
- * @param[out] info Counters (optional)
+ * @param[out] info Counters
  */
-void ocf_cache_get_shared_read_miss_lock(ocf_cache_t cache, bool *enabled,
+void ocf_cache_get_shared_read_miss_stats(ocf_cache_t cache,
 		struct ocf_shared_read_miss_info *info);
 
 #endif /* __OCF_CACHE_H__ */

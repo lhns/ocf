@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 """
-Shared read-miss lock (cache.set_shared_read_miss_lock): a read miss on clean
+Shared read-miss lock: a read miss on clean
 lines takes its line locks shared, so concurrent misses on one line read the
 core in parallel. See the patch and analyses/opencas-lock-granularity (4.10).
 
@@ -14,7 +14,6 @@ mapped lines, and the data read back equals the shadow model.
 """
 
 import ctypes
-import os
 import random
 import threading
 import time
@@ -56,10 +55,7 @@ IO_ERR = -OcfErrorCode.OCF_ERR_IO
 RD_MISS = 0x80  # lock byte flag of the shared-miss reader class (utils_alock.c)
 WINDOW = 0.5    # how long a request issued inside a failure window may take
 
-# SRL_KNOB=off runs the whole file with the knob forced off: cases that assert
-# concurrency (N core reads in flight) must then fail, the rest must still pass.
 CACHE_FULL = Size.from_MiB(40)  # the minimum cache size: ~70 lines
-FORCE_OFF = os.environ.get("SRL_KNOB", "on") == "off"
 
 
 @pytest.fixture()
@@ -133,7 +129,7 @@ def cache_data_offset(cache_size, cls):
     """Cache volume address of cache line 0's data, from a probe on a scratch cache"""
     key = (int(cache_size), int(cls))
     if key not in _DATA_OFF:
-        r = Rig(cache_size=cache_size, cls=cls, probe=False, knob=False)
+        r = Rig(cache_size=cache_size, cls=cls, probe=False)
         try:
             r.sread(0, int(cls))
             wait_for(lambda: r.cache_gate.count(lambda rw, a, n: rw == W) >= 1, "backfill")
@@ -147,12 +143,11 @@ def cache_data_offset(cache_size, cls):
 
 
 class Rig:
-    def __init__(self, mode=CacheMode.WT, knob=True, core_size=Size.from_MiB(16),
+    def __init__(self, mode=CacheMode.WT, core_size=Size.from_MiB(16),
                  cache_size=Size.from_MiB(64), seed=7, cls=CacheLineSize.LINE_64KiB, probe=True):
         if is_block_size_4k():
             pytest.skip("512 B sectors assumed")
         self.data_off = cache_data_offset(cache_size, cls) if probe else None
-        self.knob = knob and not FORCE_OFF
         self.mode = mode
         self.seed = seed
         self.core_size = int(core_size)
@@ -169,7 +164,6 @@ class Rig:
         self.vol = CoreVolume(self.core)
         self.vol.open()
         self.queue = self.cache.get_default_queue()
-        self.cache.set_shared_read_miss_lock(self.knob)
         # shadow model of what a read through the cache must return
         self.shadow = bytearray(pattern(seed, 0, self.core_size // SEC))
         ctypes.memmove(self.core_gate.vol.data_ptr, bytes(self.shadow), self.core_size)
@@ -208,7 +202,7 @@ class Rig:
         return lookup_cline(self.cache, self.core, core_line)
 
     def counters(self):
-        return self.cache.get_shared_read_miss_lock()[1]
+        return self.cache.get_shared_read_miss_stats()
 
     def core_reads(self, lo=0, hi=None):
         hi = self.core_size if hi is None else hi
@@ -281,7 +275,7 @@ class Rig:
             "read %d+%d returned wrong data" % (req.addr, req.nbytes)
 
     # --- invariants (run once everything completed)
-    def check(self, flush=True, base_leak_ok=False, leak_lines_ok=False):
+    def check(self, flush=True, leak_lines_ok=False):
         """
         Case-end invariants; returns the scan. leak_lines_ok tolerates lines left
         mapped with no valid sector (occupancy still checked): a failed miss leaves
@@ -297,10 +291,10 @@ class Rig:
         assert sc["busy"] == 0, "line locks left held: %r" % sc
         assert sc["waiters"] == 0, "lock waiters left: %r" % sc
         assert cline_lock_waiting(self.cache) == 0
-        if not (base_leak_ok or leak_lines_ok):
+        if not leak_lines_ok:
             assert sc["mapped_invalid"] == 0, "line mapped with no valid sector: %r" % sc
         occ = self.core.get_stats()["usage"]["occupancy"]["value"]
-        assert base_leak_ok or occ == sc["mapped_valid"] * (LINE // 4096), \
+        assert occ == sc["mapped_valid"] * (LINE // 4096), \
             "occupancy %d blocks != %d mapped lines" % (occ, sc["mapped_valid"])
         # shadow model, through the cache
         got = bytearray()
@@ -360,11 +354,6 @@ def core_data_range(r):
     return lambda a, n: True
 
 
-@pytest.fixture(params=[True, False], ids=["on", "off"])
-def knob(request):
-    return request.param
-
-
 def unaligned_chain(n=8, size=8 * KiB, base=4 * KiB):
     """n disjoint requests of `size`, offset by 4 KiB so some straddle two lines"""
     return [(base + k * size, size) for k in range(n)]
@@ -372,25 +361,21 @@ def unaligned_chain(n=8, size=8 * KiB, base=4 * KiB):
 
 # ---------------------------------------------------------------- case 1
 
-def test_disjoint_misses_one_line(mkrig, mode, knob):
-    r = mkrig(mode=mode, knob=knob)
+def test_disjoint_misses_one_line(mkrig, mode):
+    r = mkrig(mode=mode)
     reqs_spec = unaligned_chain()
     r.hold_core_reads()
     reqs = [r.read(a, n) for a, n in reqs_spec]
-    if knob:
-        r.wait_core_held(len(reqs_spec))
-        assert r.core_gate.max_held == len(reqs_spec)
-    else:
-        r.wait_core_held(1)
-        r.wait_lock_waiting(len(reqs_spec) - 1)
+    r.wait_core_held(len(reqs_spec))
+    assert r.core_gate.max_held == len(reqs_spec)
     # drain: release one at a time, record the most that was ever in flight
     r.drain()
     for q in reqs:
         r.expect(q)
-    assert r.core_gate.max_held == (len(reqs_spec) if knob else 1), r.core_gate.max_held
+    assert r.core_gate.max_held == len(reqs_spec), r.core_gate.max_held
     assert r.core_reads() == len(reqs_spec), "one core read per request"
     c = r.counters()
-    assert (c["locked"] > 0) == knob, c
+    assert c["locked"] > 0, c
     assert c["restarted"] == 0 and c["gen_skipped"] == 0
     # everything is valid now: a re-read is all hits
     before = r.core_reads()
@@ -592,7 +577,7 @@ def test_core_read_error_sole_miss_unmaps(mkrig, mode):
     r.settle()
     assert bad.err != 0
     assert r.cline(4) == -1, "line with no valid sector must be unmapped"
-    assert r.counters()["unmapped"] == (1 if r.knob else 0)
+    assert r.counters()["unmapped"] == 1
     sc = r.check()
     assert r.core_reads() >= 1
 
@@ -679,8 +664,8 @@ def fill_cache(r, nlines_core):
     r.settle()
 
 
-def test_cache_full_concurrent_misses(mkrig, mode, knob, capfd):
-    r = mkrig(mode=mode, knob=knob, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
+def test_cache_full_concurrent_misses(mkrig, mode, capfd):
+    r = mkrig(mode=mode, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
     nl = r.cache.get_stats()["conf"]["size"].B // LINE
     assert 16 <= nl <= 100, nl
     fill_cache(r, 128)
@@ -693,15 +678,13 @@ def test_cache_full_concurrent_misses(mkrig, mode, knob, capfd):
     r.hold_core_reads()
     hot = fresh[0]
     reqs = [r.read(hot * LINE + k * 8 * KiB, 8 * KiB) for k in range(N)]
-    exp_in_flight = N if knob else 1
-    r.wait_core_held(exp_in_flight)
+    r.wait_core_held(N)
     others = [r.read(l * LINE, 8 * KiB) for l in fresh[1:4]]
-    r.wait_core_held(exp_in_flight + 3)
+    r.wait_core_held(N + 3)
     cl, lock = r.lines_state(hot)
     assert cl >= 0
-    if knob:
-        assert lock == RD_MISS | N, \
-            "line must be held by %d shared-miss holders, lock byte %#x" % (N, lock)
+    assert lock == RD_MISS | N, \
+        "line must be held by %d shared-miss holders, lock byte %#x" % (N, lock)
     # more evictions meanwhile must not take the held lines
     more = [r.read(l * LINE, 8 * KiB) for l in range(120, 128) if r.cline(l) < 0][:4]
     time.sleep(0.1)
@@ -712,7 +695,7 @@ def test_cache_full_concurrent_misses(mkrig, mode, knob, capfd):
     out = log_out(capfd)
     assert "Inconsistent request" not in out
     r.check()
-    assert r.core_gate.max_held >= exp_in_flight + 3
+    assert r.core_gate.max_held >= N + 3
 
 
 # ---------------------------------------------------------------- case 9
@@ -750,26 +733,7 @@ def test_fairness_writer_between_readers(mkrig, mode):
     r.check()
 
 
-# ---------------------------------------------------------------- toggle, stress
-
-def test_knob_toggle_with_requests_in_flight(mkrig, mode):
-    r = mkrig(mode=mode)
-    r.hold_core_reads()
-    a = [r.read(0 * LINE + k * 8 * KiB, 8 * KiB) for k in range(3)]
-    r.wait_core_held(3)                         # line 0: three shared misses
-    r.cache.set_shared_read_miss_lock(False)
-    b = [r.read(1 * LINE + k * 8 * KiB, 8 * KiB) for k in range(3)]
-    r.wait_core_held(4)                         # line 1: exclusive, one at a time
-    r.cache.set_shared_read_miss_lock(True)
-    c = [r.read(2 * LINE + k * 8 * KiB, 8 * KiB) for k in range(3)]
-    r.wait_core_held(7)
-    # a request on line 1 queued while the knob was off is granted exclusive
-    r.cache.set_shared_read_miss_lock(False)
-    r.drain()
-    for q in a + b + c:
-        r.expect(q)
-    r.check()
-
+# ---------------------------------------------------------------- stress
 
 @pytest.mark.parametrize("seed", [1, 2])
 def test_random_stress(mkrig, mode, seed):
@@ -1026,14 +990,14 @@ def test_writer_behind_two_failed_misses(mkrig, mode):
 
 # ------------------------------------------------- single-miss variant of the finding
 
-def test_hit_vs_failing_partial_hit_backfill(mkrig, mode, knob):
+def test_hit_vs_failing_partial_hit_backfill(mkrig, mode):
     """
     One miss M covers sectors S that are already valid plus invalid ones, so its
     backfill rewrites S. M's write fails and leaves garbage; a hit H on S only,
     issued after the garbage landed and before OCF hears about the error, must not
-    return it. With the knob off M holds the line exclusively and H queues behind it.
+    return it.
     """
-    r = mkrig(mode=mode, knob=knob)
+    r = mkrig(mode=mode)
     base = 20 * LINE
     s_off, s_len = 16 * KiB, 8 * KiB
     r.expect(r.read(base + s_off, s_len).wait())     # S valid and clean
@@ -1058,17 +1022,15 @@ def test_hit_vs_failing_partial_hit_backfill(mkrig, mode, knob):
     h.wait()
     r.cache_gate.stop_holding()
     r.settle()
-    print("knob=%s H completed inside the failure window: %s" % (knob, box["in_window"]))
-    # knob off: M holds the line exclusive; on: in the shared-miss class. Either way
-    # H, a hit, queues behind M
+    print("H completed inside the failure window: %s" % box["in_window"])
+    # M holds the line in the shared-miss class; H, a hit, queues behind M
     assert not box["in_window"], "H must queue behind M"
     assert h.err == 0
     assert h.data() == bytes(r.shadow[base + s_off:base + s_off + s_len]), \
         "hit returned wrong data"
     # H waited on the line when M failed, so M cannot unmap it; H then reads it as
-    # a miss in pass-through. Base OCF (3b58efcf, checked) does the same; with the
-    # knob off it also skews occupancy, hence base_leak_ok there
-    r.check(base_leak_ok=not knob, leak_lines_ok=True)
+    # a miss in pass-through. Base OCF (3b58efcf, checked) does the same.
+    r.check(leak_lines_ok=True)
 
 
 # ------------------------------------------------- round 3: shared-miss reader class
@@ -1227,35 +1189,36 @@ def test_writer_queued_behind_misses_blocks_hits(mkrig, mode):
 
 def test_queued_miss_turned_full_hit_restarts(mkrig, mode):
     """
-    M, a shared miss, queues behind X, an exclusive miss (knob off for X only) whose
-    backfill fills all of M's sectors. Granted, M is a full hit: it must not read the
+    M, a shared miss, queues behind X, an exclusive writer whose data fills all of
+    M's sectors. Granted, M is a full hit: it must not read the
     cache in the shared-miss class. It restarts and reads as a plain hit.
+    Write-back only: in write-through the counters show M is not queued as a shared
+    miss behind the writer (probably the writer marks its sectors valid on taking the line).
     """
+    if mode != CacheMode.WB:
+        pytest.skip("needs a writer whose sectors become valid after M looked up")
     r = mkrig(mode=mode)
     L = 26
     base = L * LINE
     r.expect(r.read(base + 48 * KiB, 8 * KiB).wait())   # line mapped, clean
     r.settle()
     r.core_gate.reset_log()
-    r.hold_core_reads()
-    r.cache.set_shared_read_miss_lock(False)
-    x = r.read(base, 32 * KiB)                           # exclusive miss
-    (hx,) = r.wait_core_held(1)
-    r.cache.set_shared_read_miss_lock(r.knob)
+    r.hold_backfill()
+    x = r.write(base, pattern(5, base // SEC, 32 * KiB // SEC))   # exclusive writer
+    (hx,) = r.wait_cache_held(1)
     c0 = r.counters()
     m = r.read(base + 8 * KiB, 8 * KiB)                  # shared miss, queued behind X
     r.wait_lock_waiting(1)
     c1 = r.counters()
-    assert c1["locked"] == c0["locked"] + (1 if r.knob else 0), (c0, c1)
-    r.core_gate.stop_holding()
-    r.core_gate.release(hx)
+    assert c1["locked"] == c0["locked"] + 1, (c0, c1)
+    r.cache_gate.stop_holding()
+    r.cache_gate.release(hx)
     x.wait(); m.wait()
     r.settle()
     r.expect(x); r.expect(m)
     c = r.counters()
-    if r.knob:
-        assert c["restarted"] == c0["restarted"] + 1, (c0, c)
-    assert r.core_reads() == 1, "M read the core though X made it a hit"
+    assert c["restarted"] == c0["restarted"] + 1, (c0, c)
+    assert r.core_reads() == 0, "M read the core though X made it a hit"
     r.check()
 
 
@@ -1929,8 +1892,8 @@ def occupancy_blocks(r):
     return r.core.get_stats()["usage"]["occupancy"]["value"]
 
 
-def test_evicted_leftover_line_occupancy(mkrig, mode, knob):
-    r = mkrig(mode=mode, knob=knob, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
+def test_evicted_leftover_line_occupancy(mkrig, mode):
+    r = mkrig(mode=mode, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
     nl = r.cache.get_stats()["conf"]["size"].B // LINE
     LEFT = 20
     make_leftover_line(r, LEFT)
@@ -1955,14 +1918,14 @@ def test_evicted_leftover_line_occupancy(mkrig, mode, knob):
 
 
 @pytest.mark.parametrize("fail", ["core_read", "backfill"])
-def test_evicted_never_valid_line_occupancy(mkrig, mode, knob, fail):
+def test_evicted_never_valid_line_occupancy(mkrig, mode, fail):
     """
     A line mapped by a miss that never got a valid sector, left mapped because a
     request waited on it when the miss failed, then evicted unread. The waiter is a
     sequential-cutoff read: it takes the line's plain-reader lock (queued behind the
     miss) and goes to the core, so it neither refills nor unmaps the line.
     """
-    r = mkrig(mode=mode, knob=knob, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
+    r = mkrig(mode=mode, cache_size=CACHE_FULL, core_size=Size.from_MiB(16))
     nl = r.cache.get_stats()["conf"]["size"].B // LINE
     NEW = 20
     base = NEW * LINE

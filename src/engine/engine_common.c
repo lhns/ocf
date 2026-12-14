@@ -444,7 +444,6 @@ static bool ocf_engine_shared_read_miss(struct ocf_request *req)
 {
 	return req->rw == OCF_READ && !ocf_engine_is_hit(req) &&
 		!req->info.dirty_any && !ocf_engine_needs_repart(req) &&
-		env_atomic_read(&req->cache->shared_read_miss_lock) &&
 		!ocf_volume_is_atomic(&req->cache->device->volume);
 }
 

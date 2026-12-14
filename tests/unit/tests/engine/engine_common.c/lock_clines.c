@@ -162,10 +162,10 @@ static int teardown(void **state)
 	return 0;
 }
 
-/* Read miss of LINES lines with the given statuses; shared lock switch on.
+/* Read miss of LINES lines with the given statuses.
  * Entries with status REMAPPED are write locked by eviction: index bit set
  * when locked[i]. */
-static void prepare(const uint8_t *status, const bool *locked, bool sw)
+static void prepare(const uint8_t *status, const bool *locked)
 {
 	uint32_t i;
 
@@ -179,7 +179,6 @@ static void prepare(const uint8_t *status, const bool *locked, bool sw)
 	atomic_volume = false;
 
 	cache.device = &device;
-	env_atomic_set(&cache.shared_read_miss_lock, sw);
 
 	req->cache = &cache;
 	req->engine_cbs = &cbs;
@@ -208,7 +207,7 @@ static void lock_clines_test01(void **state)
 	print_test_description("Shared-miss lock fails: remapped lines are "
 			"unmapped and released, others untouched\n");
 
-	prepare(mixed, locked, true);
+	prepare(mixed, locked);
 	lock_ret = -OCF_ERR_NO_MEM;
 
 	ret = lock_clines(req);
@@ -254,7 +253,7 @@ static void lock_clines_test02(void **state)
 	print_test_description("Shared-miss lock fails, a remapped line without "
 			"index bit: unmapped, not unlocked\n");
 
-	prepare(mixed, locked, true);
+	prepare(mixed, locked);
 	lock_ret = -OCF_ERR_NO_MEM;
 
 	ret = lock_clines(req);
@@ -277,7 +276,7 @@ static void lock_clines_success(int lock)
 	uint32_t i;
 	int ret;
 
-	prepare(mixed, locked, true);
+	prepare(mixed, locked);
 	lock_ret = lock;
 
 	ret = lock_clines(req);
@@ -316,39 +315,10 @@ static void lock_clines_test05(void **state)
 	uint32_t i;
 	int ret;
 
-	print_test_description("Switch off: exclusive lock, no shared-miss "
-			"handling\n");
-
-	prepare(mixed, locked, false);
-	lock_ret = -OCF_ERR_NO_MEM;
-
-	ret = lock_clines(req);
-
-	assert_int_equal(ret, -OCF_ERR_NO_MEM);
-	assert_int_equal(lock_wr_calls, 1);
-	assert_int_equal(lock_rd_miss_calls, 0);
-	assert_false(req->shared_miss);
-	assert_int_equal(env_atomic64_read(&cache.shared_read_miss.locked), 0);
-	assert_int_equal(req->map[1].status, LOOKUP_REMAPPED);
-	assert_int_equal(req->map[3].status, LOOKUP_REMAPPED);
-	assert_int_equal(alock_status[0], 0xa);
-	for (i = 0; i < LINES; i++) {
-		assert_int_equal(downgraded[i], 0);
-		assert_int_equal(unmapped[i], 0);
-		assert_int_equal(unlocked[i], 0);
-	}
-}
-
-static void lock_clines_test06(void **state)
-{
-	const bool locked[LINES] = {false, true, false, true};
-	uint32_t i;
-	int ret;
-
-	print_test_description("Switch on, atomic cache volume: exclusive "
+	print_test_description("Atomic cache volume: exclusive "
 			"lock, no shared-miss handling\n");
 
-	prepare(mixed, locked, true);
+	prepare(mixed, locked);
 	atomic_volume = true;
 	lock_ret = OCF_LOCK_ACQUIRED;
 
@@ -374,7 +344,6 @@ int main(void)
 		cmocka_unit_test_setup_teardown(lock_clines_test03, setup, teardown),
 		cmocka_unit_test_setup_teardown(lock_clines_test04, setup, teardown),
 		cmocka_unit_test_setup_teardown(lock_clines_test05, setup, teardown),
-		cmocka_unit_test_setup_teardown(lock_clines_test06, setup, teardown),
 	};
 
 	print_message("Unit test for lock_clines\n");
