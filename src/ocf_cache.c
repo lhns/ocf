@@ -334,29 +334,17 @@ void ocf_cache_get_flush_skip(ocf_cache_t cache, bool *enabled,
 		*skipped = env_atomic64_read(&cache->flushes_skipped);
 }
 
-void ocf_cache_set_shared_read_miss_lock(ocf_cache_t cache, bool enabled)
-{
-	OCF_CHECK_NULL(cache);
-	env_atomic_set(&cache->shared_read_miss_lock, enabled);
-}
-
-void ocf_cache_get_shared_read_miss_lock(ocf_cache_t cache, bool *enabled,
+void ocf_cache_get_shared_read_miss_stats(ocf_cache_t cache,
 		struct ocf_shared_read_miss_info *info)
 {
 	OCF_CHECK_NULL(cache);
+	OCF_CHECK_NULL(info);
 
-	if (enabled)
-		*enabled = env_atomic_read(&cache->shared_read_miss_lock);
-	if (info) {
-		info->locked = env_atomic64_read(
-				&cache->shared_read_miss.locked);
-		info->restarted = env_atomic64_read(
-				&cache->shared_read_miss.restarted);
-		info->gen_skipped = env_atomic64_read(
-				&cache->shared_read_miss.gen_skipped);
-		info->unmapped = env_atomic64_read(
-				&cache->shared_read_miss.unmapped);
-	}
+	info->locked = env_atomic64_read(&cache->shared_read_miss.locked);
+	info->restarted = env_atomic64_read(&cache->shared_read_miss.restarted);
+	info->gen_skipped = env_atomic64_read(
+			&cache->shared_read_miss.gen_skipped);
+	info->unmapped = env_atomic64_read(&cache->shared_read_miss.unmapped);
 }
 
 struct ocf_cache_volume {
