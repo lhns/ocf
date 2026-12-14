@@ -339,6 +339,33 @@ static void lock_clines_test05(void **state)
 	}
 }
 
+static void lock_clines_test06(void **state)
+{
+	const bool locked[LINES] = {false, true, false, true};
+	uint32_t i;
+	int ret;
+
+	print_test_description("Switch on, atomic cache volume: exclusive "
+			"lock, no shared-miss handling\n");
+
+	prepare(mixed, locked, true);
+	atomic_volume = true;
+	lock_ret = OCF_LOCK_ACQUIRED;
+
+	ret = lock_clines(req);
+
+	assert_int_equal(ret, OCF_LOCK_ACQUIRED);
+	assert_int_equal(lock_wr_calls, 1);
+	assert_int_equal(lock_rd_miss_calls, 0);
+	assert_false(req->shared_miss);
+	assert_int_equal(env_atomic64_read(&cache.shared_read_miss.locked), 0);
+	for (i = 0; i < LINES; i++) {
+		assert_int_equal(downgraded[i], 0);
+		assert_int_equal(unmapped[i], 0);
+		assert_int_equal(unlocked[i], 0);
+	}
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -347,6 +374,7 @@ int main(void)
 		cmocka_unit_test_setup_teardown(lock_clines_test03, setup, teardown),
 		cmocka_unit_test_setup_teardown(lock_clines_test04, setup, teardown),
 		cmocka_unit_test_setup_teardown(lock_clines_test05, setup, teardown),
+		cmocka_unit_test_setup_teardown(lock_clines_test06, setup, teardown),
 	};
 
 	print_message("Unit test for lock_clines\n");
