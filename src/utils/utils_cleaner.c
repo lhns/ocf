@@ -502,13 +502,16 @@ struct ocf_cleaner_range {
 	uint16_t end;
 };
 
+/* Most ranges one line can have: dirty and clean blocks alternate */
+#define OCF_CLEANER_MAX_RANGES \
+	(ocf_cache_line_size_max / OCF_BLOCK_SIZE / 2 + 1)
+
 /*
  * Find the dirty block ranges of a line (metadata must be protected by the
- * caller). With @ranges they are recorded and their count is returned, so the
- * caller can submit them after dropping the metadata lock. Without @ranges
- * each range is submitted right away.
+ * caller) and record them in @ranges, so the caller can submit them after
+ * dropping the metadata lock. Returns their count.
  */
-static uint32_t _ocf_cleaner_core_submit_io(struct ocf_request *req,
+static uint32_t _ocf_cleaner_dirty_ranges(struct ocf_request *req,
 		struct ocf_map_info *iter, struct ocf_cleaner_range *ranges)
 {
 	uint64_t i, dirty_start = 0;
@@ -516,24 +519,14 @@ static uint32_t _ocf_cleaner_core_submit_io(struct ocf_request *req,
 	bool counting_dirty = false;
 	uint32_t n = 0;
 
-#define OCF_CLEANER_RANGE(_begin, _end) do { \
-		if (ranges) { \
-			ranges[n].begin = (_begin); \
-			ranges[n].end = (_end); \
-			n++; \
-		} else { \
-			_ocf_cleaner_core_io_for_dirty_range(req, iter, \
-					(_begin), (_end)); \
-		} \
-	} while (0)
-
 	/* Check integrity of entry to be cleaned */
 	if (metadata_test_valid(cache, iter->coll_idx)
 		&& metadata_test_dirty(cache, iter->coll_idx)) {
 
-		OCF_CLEANER_RANGE(0, ocf_line_blocks(cache));
+		ranges[0].begin = 0;
+		ranges[0].end = ocf_line_blocks(cache);
 
-		return n;
+		return 1;
 	}
 
 	/* Sector cleaning, a little effort is required to this */
@@ -541,7 +534,9 @@ static uint32_t _ocf_cleaner_core_submit_io(struct ocf_request *req,
 		if (!_ocf_cleaner_block_is_dirty(cache, iter->coll_idx, i)) {
 			if (counting_dirty) {
 				counting_dirty = false;
-				OCF_CLEANER_RANGE(dirty_start, i);
+				ranges[n].begin = dirty_start;
+				ranges[n].end = i;
+				n++;
 			}
 
 			continue;
@@ -554,10 +549,11 @@ static uint32_t _ocf_cleaner_core_submit_io(struct ocf_request *req,
 
 	}
 
-	if (counting_dirty)
-		OCF_CLEANER_RANGE(dirty_start, i);
-
-#undef OCF_CLEANER_RANGE
+	if (counting_dirty) {
+		ranges[n].begin = dirty_start;
+		ranges[n].end = i;
+		n++;
+	}
 
 	return n;
 }
@@ -567,7 +563,7 @@ static int _ocf_cleaner_fire_core(struct ocf_request *req)
 	uint32_t i, j, n;
 	struct ocf_map_info *iter;
 	ocf_cache_t cache = req->cache;
-	struct ocf_cleaner_range *ranges;
+	struct ocf_cleaner_range ranges[OCF_CLEANER_MAX_RANGES];
 
 	OCF_DEBUG_TRACE(req->cache);
 
@@ -577,11 +573,8 @@ static int _ocf_cleaner_fire_core(struct ocf_request *req)
 	 * Submitting to the core can sleep (writeback throttling of the core
 	 * block device), so it must not happen under the metadata lock:
 	 * foreground requests on this queue and in the whole cache wait for
-	 * that lock. Only the dirty ranges are computed under it. If there is
-	 * no memory for the ranges, submit under the lock.
+	 * that lock. Only the dirty ranges are computed under it.
 	 */
-	ranges = env_malloc((ocf_line_blocks(cache) / 2 + 1) * sizeof(*ranges),
-			ENV_MEM_NOIO);
 
 	/* Submits writes to the core */
 	ocf_req_forward_core_get(req);
@@ -600,7 +593,7 @@ static int _ocf_cleaner_fire_core(struct ocf_request *req)
 				req->lock_idx, req->map[i].core_id,
 				req->map[i].core_line);
 
-		n = _ocf_cleaner_core_submit_io(req, iter, ranges);
+		n = _ocf_cleaner_dirty_ranges(req, iter, ranges);
 
 		ocf_hb_cline_prot_unlock_rd(&cache->metadata.lock,
 				req->lock_idx, req->map[i].core_id,
@@ -612,8 +605,6 @@ static int _ocf_cleaner_fire_core(struct ocf_request *req)
 		}
 	}
 	ocf_req_forward_core_put(req);
-
-	env_free(ranges);
 
 	return 0;
 }
