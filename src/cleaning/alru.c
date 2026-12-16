@@ -1080,9 +1080,22 @@ static void alru_clean(struct alru_context *ctx)
 	if (to_clean > 0) {
 		fctx->flush_perfomed = true;
 		ocf_cleaner_sort_flush_data(fctx->flush_data, to_clean);
+		/*
+		 * Exclusive access covers only the collection and the sort.
+		 * The cleaner must not run under it: its cache reads sleep
+		 * when the cache device queue is full, and every request of
+		 * the cache needs this lock shared. The list is not stable
+		 * after this point, which is fine: the cleaner takes the line
+		 * locks and _ocf_cleaner_check_map revalidates core id, core
+		 * line and dirty under them (ocf_lru.c fires the cleaner
+		 * without the metadata lock as well).
+		 * flush_data is read only while ocf_cleaner_fire populates
+		 * its requests, before it returns, and is freed in
+		 * alru_clean_complete, which runs after the last request.
+		 */
+		ocf_metadata_end_exclusive_access(&cache->metadata.lock);
 		ocf_cleaner_do_flush_data_async(cache, fctx->flush_data,
 				to_clean, &fctx->attribs);
-		ocf_metadata_end_exclusive_access(&cache->metadata.lock);
 		return;
 	}
 
