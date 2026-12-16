@@ -51,6 +51,7 @@ static struct ocf_request *_ocf_cleaner_alloc_req(struct ocf_cache *cache,
 
 	req->info.internal = true;
 	req->info.cleaner_cache_line_lock = attribs->lock_cacheline;
+	req->cleaner_next = NULL;
 
 	/* Allocate pages for cleaning IO */
 	req->data = ctx_data_alloc(cache->owner,
@@ -108,7 +109,16 @@ static struct ocf_request *_ocf_cleaner_alloc_master_req(
 	req->master_io_req = attribs->cmpl_fn;
 	req->complete_queue = attribs->cmpl_queue;
 
-	/* The count of all requests */
+	/*
+	 * master_remaining invariant: 1 for the ocf_cleaner_fire() call itself
+	 * plus 1 for every request of the chain (the master included) that
+	 * has not finished. A request counts from the moment it is linked
+	 * into the chain, so a request that is queued to start, or never
+	 * started because of an error, still keeps the master alive. The
+	 * count drops when the request finishes, or when it is discarded
+	 * unfired (_ocf_cleaner_abort_chain). Whoever takes it to 0 completes
+	 * the master.
+	 */
 	env_atomic_set(&req->master_remaining, 1);
 
 	/* Keep master alive till all sub-requests complete */
@@ -266,10 +276,49 @@ static bool _ocf_cleaner_block_is_dirty(struct ocf_cache *cache,
 	return valid ? dirty : false;
 }
 
+static int _ocf_cleaner_do_fire(struct ocf_request *req);
+static void _ocf_cleaner_abort_chain(struct ocf_request *req, int err);
+
+/* Engine handler of a chained request: start it from its queue */
+static int _ocf_cleaner_fire_next(struct ocf_request *req)
+{
+	int err = _ocf_cleaner_do_fire(req);
+
+	if (err)
+		_ocf_cleaner_abort_chain(req, err);
+
+	return 0;
+}
+
+/*
+ * Sub-requests of one cleaner_fire run in sequence, so only the cache lines
+ * of the running sub-request are locked. The next one is queued, not called,
+ * to keep the stack flat and to let foreground requests of the queue run
+ * in between.
+ */
+static void _ocf_cleaner_start_next(struct ocf_request *req)
+{
+	struct ocf_request *next = req->cleaner_next;
+
+	if (!next)
+		return;
+
+	req->cleaner_next = NULL;
+	next->engine_handler = _ocf_cleaner_fire_next;
+	ocf_queue_push_req(next, OCF_QUEUE_PRIO_HIGH);
+}
+
 static void _ocf_cleaner_finish_req(struct ocf_request *req)
 {
 	/* Handle cache lines unlocks */
 	_ocf_cleaner_cache_line_unlock(req);
+
+	/*
+	 * Start the next request of the chain before this one stops
+	 * counting in master_remaining, so the master cannot complete in
+	 * between.
+	 */
+	_ocf_cleaner_start_next(req);
 
 	/* Signal completion to the caller of cleaning */
 	_ocf_cleaner_complete_req(req);
@@ -447,21 +496,44 @@ static void _ocf_cleaner_core_io_for_dirty_range(struct ocf_request *req,
 			BLOCKS_TO_BYTES(end - begin), offset);
 }
 
-static void _ocf_cleaner_core_submit_io(struct ocf_request *req,
-		struct ocf_map_info *iter)
+/* Dirty block range of one cache line, in blocks */
+struct ocf_cleaner_range {
+	uint16_t begin;
+	uint16_t end;
+};
+
+/*
+ * Find the dirty block ranges of a line (metadata must be protected by the
+ * caller). With @ranges they are recorded and their count is returned, so the
+ * caller can submit them after dropping the metadata lock. Without @ranges
+ * each range is submitted right away.
+ */
+static uint32_t _ocf_cleaner_core_submit_io(struct ocf_request *req,
+		struct ocf_map_info *iter, struct ocf_cleaner_range *ranges)
 {
 	uint64_t i, dirty_start = 0;
 	struct ocf_cache *cache = req->cache;
 	bool counting_dirty = false;
+	uint32_t n = 0;
+
+#define OCF_CLEANER_RANGE(_begin, _end) do { \
+		if (ranges) { \
+			ranges[n].begin = (_begin); \
+			ranges[n].end = (_end); \
+			n++; \
+		} else { \
+			_ocf_cleaner_core_io_for_dirty_range(req, iter, \
+					(_begin), (_end)); \
+		} \
+	} while (0)
 
 	/* Check integrity of entry to be cleaned */
 	if (metadata_test_valid(cache, iter->coll_idx)
 		&& metadata_test_dirty(cache, iter->coll_idx)) {
 
-		_ocf_cleaner_core_io_for_dirty_range(req, iter, 0,
-				ocf_line_blocks(cache));
+		OCF_CLEANER_RANGE(0, ocf_line_blocks(cache));
 
-		return;
+		return n;
 	}
 
 	/* Sector cleaning, a little effort is required to this */
@@ -469,8 +541,7 @@ static void _ocf_cleaner_core_submit_io(struct ocf_request *req,
 		if (!_ocf_cleaner_block_is_dirty(cache, iter->coll_idx, i)) {
 			if (counting_dirty) {
 				counting_dirty = false;
-				_ocf_cleaner_core_io_for_dirty_range(req, iter,
-						dirty_start, i);
+				OCF_CLEANER_RANGE(dirty_start, i);
 			}
 
 			continue;
@@ -484,18 +555,33 @@ static void _ocf_cleaner_core_submit_io(struct ocf_request *req,
 	}
 
 	if (counting_dirty)
-		_ocf_cleaner_core_io_for_dirty_range(req, iter, dirty_start, i);
+		OCF_CLEANER_RANGE(dirty_start, i);
+
+#undef OCF_CLEANER_RANGE
+
+	return n;
 }
 
 static int _ocf_cleaner_fire_core(struct ocf_request *req)
 {
-	uint32_t i;
+	uint32_t i, j, n;
 	struct ocf_map_info *iter;
 	ocf_cache_t cache = req->cache;
+	struct ocf_cleaner_range *ranges;
 
 	OCF_DEBUG_TRACE(req->cache);
 
 	ocf_req_forward_core_init(req, _ocf_cleaner_core_io_end);
+
+	/*
+	 * Submitting to the core can sleep (writeback throttling of the core
+	 * block device), so it must not happen under the metadata lock:
+	 * foreground requests on this queue and in the whole cache wait for
+	 * that lock. Only the dirty ranges are computed under it. If there is
+	 * no memory for the ranges, submit under the lock.
+	 */
+	ranges = env_malloc((ocf_line_blocks(cache) / 2 + 1) * sizeof(*ranges),
+			ENV_MEM_NOIO);
 
 	/* Submits writes to the core */
 	ocf_req_forward_core_get(req);
@@ -514,13 +600,20 @@ static int _ocf_cleaner_fire_core(struct ocf_request *req)
 				req->lock_idx, req->map[i].core_id,
 				req->map[i].core_line);
 
-		_ocf_cleaner_core_submit_io(req, iter);
+		n = _ocf_cleaner_core_submit_io(req, iter, ranges);
 
 		ocf_hb_cline_prot_unlock_rd(&cache->metadata.lock,
 				req->lock_idx, req->map[i].core_id,
 				req->map[i].core_line);
+
+		for (j = 0; j < n; j++) {
+			_ocf_cleaner_core_io_for_dirty_range(req, iter,
+					ranges[j].begin, ranges[j].end);
+		}
 	}
 	ocf_req_forward_core_put(req);
+
+	env_free(ranges);
 
 	return 0;
 }
@@ -628,21 +721,15 @@ static int _ocf_cleaner_check_map(struct ocf_request *req)
 
 static int _ocf_cleaner_do_fire(struct ocf_request *req)
 {
-	struct ocf_request *master;
 	int result;
 
 	req->engine_handler = _ocf_cleaner_check_map;
 	req->addr = req->core_line_count * ocf_line_size(req->cache);
 
-	master = (req->master_io_req_type == ocf_cleaner_req_type_master) ?
-			req : req->master_io_req;
-
 	/* Handle cache lines locks */
 	result = _ocf_cleaner_cache_line_lock(req);
 
 	if (result >= 0) {
-		env_atomic_inc(&master->master_remaining);
-
 		if (result == OCF_LOCK_ACQUIRED) {
 			OCF_DEBUG_MSG(req->cache, "Lock acquired");
 			_ocf_cleaner_check_map(req);
@@ -657,11 +744,28 @@ static int _ocf_cleaner_do_fire(struct ocf_request *req)
 	return result;
 }
 
-static void _ocf_cleaner_fire_error(struct ocf_request *master,
-		struct ocf_request *req, int err)
+/*
+ * Request @req could not be started: free it and the rest of its chain,
+ * which was never started, and drop their counts from master_remaining.
+ * The master completes with @err when the started ones are done.
+ */
+static void _ocf_cleaner_abort_chain(struct ocf_request *req, int err)
 {
+	struct ocf_request *next;
+	struct ocf_request *master = (req->master_io_req_type ==
+			ocf_cleaner_req_type_master) ? req : req->master_io_req;
+
 	master->error = err;
-	_ocf_cleaner_dealloc_req(req);
+
+	for (; req; req = next) {
+		next = req->cleaner_next;
+		req->cleaner_next = NULL;
+
+		/* Completing may free the master, but only after the last
+		 * request of the chain, which keeps it alive */
+		_ocf_cleaner_complete_req(req);
+		_ocf_cleaner_dealloc_req(req);
+	}
 }
 
 static uint32_t ocf_cleaner_populate_req(struct ocf_request *req, uint32_t curr,
@@ -725,7 +829,7 @@ void ocf_cleaner_fire(struct ocf_cache *cache,
 	 * contexts. Then succeeding request we call salve requests which
 	 * contains reference to the master request
 	 */
-	struct ocf_request *req = NULL, *master;
+	struct ocf_request *req = NULL, *master, *tail;
 	int err;
 
 	/* Allocate master request */
@@ -742,12 +846,16 @@ void ocf_cleaner_fire(struct ocf_cache *cache,
 		goto out;
 	}
 
-	err = _ocf_cleaner_do_fire(master);
-	if (err) {
-		_ocf_cleaner_fire_error(master, master, err);
-		goto out;
-	}
+	/* The master is first in the chain, see master_remaining */
+	env_atomic_inc(&master->master_remaining);
+	tail = master;
 
+	/*
+	 * Allocate and populate all requests first, so that the getter (which
+	 * reads the caller's flush data) is not used after this loop, then
+	 * start only the first one. The others follow one by one, each from
+	 * the end of the previous (_ocf_cleaner_finish_req).
+	 */
 	while (curr < count) {
 		max = OCF_MIN(max, count - curr);
 		req = _ocf_cleaner_alloc_slave_req(master, max, attribs);
@@ -761,14 +869,17 @@ void ocf_cleaner_fire(struct ocf_cache *cache,
 			break;
 		}
 
-		err = _ocf_cleaner_do_fire(req);
-		if (err) {
-			_ocf_cleaner_fire_error(master, req, err);
-			break;
-		}
+		env_atomic_inc(&master->master_remaining);
+		tail->cleaner_next = req;
+		tail = req;
 	}
 
+	err = _ocf_cleaner_do_fire(master);
+	if (err)
+		_ocf_cleaner_abort_chain(master, err);
+
 out:
+	/* Drop the count of this call */
 	_ocf_cleaner_complete_req(master);
 }
 

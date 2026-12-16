@@ -217,6 +217,10 @@ struct ocf_request {
 	void *master_io_req;
 	/*!< Core device request context (core private info) */
 
+	struct ocf_request *cleaner_next;
+	/*!< Next request of the same cleaner fire, started when this one
+	 * finishes */
+
 	ctx_data_t *data;
 	/*!< Request data*/
 
