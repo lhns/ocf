@@ -166,23 +166,23 @@ static void _ocf_cleaner_dealloc_req(struct ocf_request *req)
 	ocf_req_put(req);
 }
 
+/* Master of the chain @req belongs to (@req itself if it is the master) */
+static struct ocf_request *_ocf_cleaner_get_master(struct ocf_request *req)
+{
+	if (ocf_cleaner_req_type_master == req->master_io_req_type)
+		return req;
+
+	ENV_BUG_ON(ocf_cleaner_req_type_slave != req->master_io_req_type);
+
+	return req->master_io_req;
+}
+
 /*
  * cleaner - Get clean result
  */
 static void _ocf_cleaner_set_error(struct ocf_request *req)
 {
-	struct ocf_request *master = NULL;
-
-	if (ocf_cleaner_req_type_master == req->master_io_req_type) {
-		master = req;
-	} else if (ocf_cleaner_req_type_slave == req->master_io_req_type) {
-		master = req->master_io_req;
-	} else {
-		ENV_BUG();
-		return;
-	}
-
-	master->error = -OCF_ERR_IO;
+	_ocf_cleaner_get_master(req)->error = -OCF_ERR_IO;
 }
 
 static int _ocf_cleaner_complete(struct ocf_request *master)
@@ -198,18 +198,10 @@ static int _ocf_cleaner_complete(struct ocf_request *master)
 
 static void _ocf_cleaner_complete_req(struct ocf_request *req)
 {
-	struct ocf_request *master = NULL;
+	struct ocf_request *master = _ocf_cleaner_get_master(req);
 
-	if (ocf_cleaner_req_type_master == req->master_io_req_type) {
-		OCF_DEBUG_MSG(req->cache, "Master completion");
-		master = req;
-	} else if (ocf_cleaner_req_type_slave == req->master_io_req_type) {
-		OCF_DEBUG_MSG(req->cache, "Slave completion");
-		master = req->master_io_req;
-	} else {
-		ENV_BUG();
-		return;
-	}
+	OCF_DEBUG_MSG(req->cache, master == req ?
+			"Master completion" : "Slave completion");
 
 	OCF_DEBUG_PARAM(req->cache, "Master requests remaining = %d",
 			env_atomic_read(&master->master_remaining));
@@ -743,10 +735,8 @@ static int _ocf_cleaner_do_fire(struct ocf_request *req)
 static void _ocf_cleaner_abort_chain(struct ocf_request *req, int err)
 {
 	struct ocf_request *next;
-	struct ocf_request *master = (req->master_io_req_type ==
-			ocf_cleaner_req_type_master) ? req : req->master_io_req;
 
-	master->error = err;
+	_ocf_cleaner_get_master(req)->error = err;
 
 	for (; req; req = next) {
 		next = req->cleaner_next;
@@ -784,10 +774,8 @@ static uint32_t ocf_cleaner_populate_req(struct ocf_request *req, uint32_t curr,
 		 * be unmapped or its core removed meanwhile. Skip it: it is
 		 * not cleaned, check_map would drop it anyway.
 		 */
-		if (core_id >= OCF_CORE_NUM)
-			continue;
 		core = ocf_cache_get_core(req->cache, core_id);
-		if (!core->added || !core->opened)
+		if (!core || !core->added || !core->opened)
 			continue;
 
 		if (last_core_id == OCF_CORE_ID_INVALID) {
@@ -818,21 +806,19 @@ void ocf_cleaner_fire(struct ocf_cache *cache,
 		const struct ocf_cleaner_attribs *attribs)
 {
 	uint32_t count = attribs->count, curr = 0;
-	/* max cache lines to be cleaned with one request: 1024 if over 4k lines
-	 * to be flushed, otherwise 128. for large cleaning operations, 1024 is
-	 * optimal number, but for smaller 1024 is too large to benefit from
-	 * cleaning request overlapping
+	/*
+	 * Max cache lines per request: 1024 if over 4096 lines are to be
+	 * cleaned, otherwise 128 (also the low memory fallback). The split is
+	 * kept from upstream. The requests of one call run in sequence.
 	 */
 	uint32_t max = _ocf_cleaner_get_req_max_count(count, false);
-	/* it is possible that more than one cleaning request will be generated
-	 * for each cleaning order, thus multiple allocations. At the end of
-	 * loop, req is set to zero and NOT deallocated, as deallocation is
-	 * handled in completion.
-	 * In addition first request we call master which contains completion
-	 * contexts. Then succeeding request we call salve requests which
-	 * contains reference to the master request
+	/*
+	 * More than one cleaning request can be generated for one call. The
+	 * first is the master, which holds the completion context, the
+	 * following are slaves, which refer to the master. They are freed when
+	 * they complete.
 	 */
-	struct ocf_request *req = NULL, *master, *tail;
+	struct ocf_request *req, *master, *tail;
 	int err;
 
 	/* Allocate master request */
