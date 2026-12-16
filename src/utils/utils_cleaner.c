@@ -776,6 +776,7 @@ static uint32_t ocf_cleaner_populate_req(struct ocf_request *req, uint32_t curr,
 	ocf_cache_line_t cache_line;
 	uint64_t core_line;
 	ocf_core_id_t core_id, last_core_id = OCF_CORE_ID_INVALID;
+	ocf_core_t core;
 
 	for (map_curr = 0; map_curr < map_max && curr < count; curr++) {
 		if (attribs->getter(req->cache, attribs->getter_context,
@@ -787,9 +788,20 @@ static uint32_t ocf_cleaner_populate_req(struct ocf_request *req, uint32_t curr,
 		ocf_metadata_get_core_info(req->cache, cache_line,
 				&core_id, &core_line);
 
+		/*
+		 * The caller does not hold the metadata lock, so the line can
+		 * be unmapped or its core removed meanwhile. Skip it: it is
+		 * not cleaned, check_map would drop it anyway.
+		 */
+		if (core_id >= OCF_CORE_NUM)
+			continue;
+		core = ocf_cache_get_core(req->cache, core_id);
+		if (!core->added || !core->opened)
+			continue;
+
 		if (last_core_id == OCF_CORE_ID_INVALID) {
 			last_core_id = core_id;
-			req->core = ocf_cache_get_core(req->cache, core_id);
+			req->core = core;
 		}
 
 		if (core_id != last_core_id)

@@ -1087,8 +1087,7 @@ static void alru_clean(struct alru_context *ctx)
 		 * the cache needs this lock shared. The list is not stable
 		 * after this point, which is fine: the cleaner takes the line
 		 * locks and _ocf_cleaner_check_map revalidates core id, core
-		 * line and dirty under them (ocf_lru.c fires the cleaner
-		 * without the metadata lock as well).
+		 * line and dirty under them.
 		 * flush_data is read only while ocf_cleaner_fire populates
 		 * its requests, before it returns, and is freed in
 		 * alru_clean_complete, which runs after the last request.
