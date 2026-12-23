@@ -43,27 +43,21 @@ DIRECT_MODES = [CacheMode.PT, CacheMode.WI]
 # ----------------------------------------------------------------------------
 
 
-def test_switch_default_off_and_counters(pyocf_ctx):
-    h = Harness(pyocf_ctx, cache_mode=CacheMode.PT, flush_skip=False)
-    assert h.cache.get_flush_skip() == (False, 0, 0)
+def test_counters(pyocf_ctx):
+    h = Harness(pyocf_ctx, cache_mode=CacheMode.PT)
+    assert h.cache.get_flush_skip_stats() == (0, 0)
 
     h.write(1)
-    h.flush()
-    h.flush()
-    # switch off: everything is forwarded
-    assert h.cache.get_flush_skip() == (False, 2, 0)
-    assert h.drive.flush_arrived == 2
-
-    h.cache.set_flush_skip(True)
+    h.flush()  # forwarded
     h.flush()  # nothing written since the last successful flush
-    assert h.cache.get_flush_skip() == (True, 2, 1)
-    assert h.drive.flush_arrived == 2
+    assert h.cache.get_flush_skip_stats() == (1, 1)
+    assert h.drive.flush_arrived == 1
 
     h.write(2)
     h.flush()
     h.flush()
-    assert h.cache.get_flush_skip() == (True, 3, 2)
-    assert h.drive.flush_arrived == 3
+    assert h.cache.get_flush_skip_stats() == (2, 2)
+    assert h.drive.flush_arrived == 2
 
     h.verify_images()
 
@@ -253,7 +247,6 @@ def test_composite_core_member_flush_fails(pyocf_ctx):
         cvol.add(m)
     cvol.open()
     cache = Cache.start_on_device(RamVolume(Size.from_MiB(40)), cache_mode=CacheMode.PT)
-    cache.set_flush_skip(True)
     core = Core.using_device(CompositeCore(cvol, 1024 * BLK))
     cache.add_core(core)
     vol = CoreVolume(core)
@@ -504,19 +497,6 @@ def test_cleaner_concurrent(pyocf_ctx):
 # ----------------------------------------------------------------------------
 
 
-def test_switch_defaults_off_after_load(pyocf_ctx):
-    h = Harness(pyocf_ctx, cache_mode=CacheMode.WB)
-    assert h.cache.get_flush_skip()[0]
-    h.write(1)
-    h.vol.close()
-    h.cache.stop()
-    cache = Cache.load_from_device(h.cache_dev)
-    assert cache.get_flush_skip() == (False, 0, 0)
-    core = cache.get_core_by_name(h.core_name)
-    cache.stop()
-    del core
-
-
 def test_first_flush_after_load_forwarded(pyocf_ctx):
     h = Harness(pyocf_ctx, cache_mode=CacheMode.PT)
     h.write(1)
@@ -526,7 +506,6 @@ def test_first_flush_after_load_forwarded(pyocf_ctx):
     h.vol = None
 
     cache = Cache.load_from_device(h.cache_dev)
-    cache.set_flush_skip(True)
     core = cache.get_core_by_name(h.core_name)
     vol = CoreVolume(core)
     vol.open()
@@ -534,7 +513,7 @@ def test_first_flush_after_load_forwarded(pyocf_ctx):
     for _ in range(2):
         io = vol.new_io(queue, 0, 0, IoDir.WRITE, 0, 0)
         assert int(Sync(io).submit_flush().results["err"]) == 0
-    assert cache.get_flush_skip() == (True, 1, 1)
+    assert cache.get_flush_skip_stats() == (1, 1)
     vol.close()
     cache.stop()
 
@@ -552,33 +531,6 @@ def test_first_flush_after_core_add_forwarded(pyocf_ctx):
     h.flush()
     h.flush()
     assert h.counters() == (2, 2)
-
-
-def test_switch_on_with_direct_writes_pending(pyocf_ctx):
-    h = Harness(pyocf_ctx, cache_mode=CacheMode.PT, flush_skip=False)
-    h.flush()
-    h.write(3)  # direct write, never flushed
-    h.cache.set_flush_skip(True)
-    h.flush()
-    assert h.counters() == (2, 0)
-    h.flush()
-    assert h.counters() == (2, 1)
-    h.cache.set_flush_skip(False)
-    h.write(4)
-    h.cache.set_flush_skip(True)
-    h.flush()
-    assert h.counters() == (3, 1)
-    h.verify_images()
-
-
-def test_switch_off_flush_advances_tracking(pyocf_ctx):
-    h = Harness(pyocf_ctx, cache_mode=CacheMode.PT, flush_skip=False)
-    h.write(3)
-    h.flush()  # forwarded while off
-    h.cache.set_flush_skip(True)
-    h.flush()  # nothing since: skipped
-    assert h.counters() == (1, 1)
-    h.verify_images()
 
 
 # ----------------------------------------------------------------------------
@@ -648,14 +600,13 @@ def flush_ok(h):
         return False
 
 
-def random_sequence(ctx, seed, switch=True, failures=True):
+def random_sequence(ctx, seed, failures=True):
     rng = random.Random(seed)
     mode = rng.choice(ALL_MODES)
     h = Harness(
         ctx,
         cache_mode=mode,
         seq_cutoff=rng.choice([None, (SeqCutOffPolicy.ALWAYS, 8 * BLK)]),
-        flush_skip=switch,
     )
     h.set_class_mode(1, rng.choice(ALL_MODES))
     outstanding = []
@@ -732,10 +683,6 @@ def random_sequence(ctx, seed, switch=True, failures=True):
                 h.log("class1 mode %s" % m.name)
                 if flush_ok(h):
                     h.set_class_mode(1, m)
-        elif r < 0.9:
-            on = rng.random() < 0.8
-            h.log("switch %s" % (switch and on))
-            h.cache.set_flush_skip(switch and on)
         elif r < 0.95:
             if failures:
                 h.drive.fail_flushes = 1
@@ -746,7 +693,6 @@ def random_sequence(ctx, seed, switch=True, failures=True):
     for op in outstanding:
         op.wait()
     h.drive.fail_flushes = 0
-    h.cache.set_flush_skip(switch)
     h.flush()
     h.flush()
     return h
@@ -754,12 +700,5 @@ def random_sequence(ctx, seed, switch=True, failures=True):
 
 @pytest.mark.parametrize("seed", range(ITERATIONS))
 def test_random_sequences(pyocf_ctx, seed):
-    """
-    The sequence must not violate the oracle, with the switch off (every flush is
-    forwarded) and on.
-    """
-    def run(switch):
-        random_sequence(pyocf_ctx, seed, switch=switch).verify_images(seed=seed)
-
-    run(False)
-    run(True)
+    """The sequence must not violate the oracle"""
+    random_sequence(pyocf_ctx, seed).verify_images(seed=seed)
