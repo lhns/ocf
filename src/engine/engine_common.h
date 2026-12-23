@@ -248,7 +248,8 @@ enum ocf_shared_miss_exit {
 void ocf_engine_shared_miss_release(struct ocf_request *req,
 		enum ocf_shared_miss_exit exit);
 
-void ocf_engine_shared_miss_invalidate(struct ocf_request *req, bool written);
+void ocf_engine_shared_miss_invalidate(struct ocf_request *req);
+void ocf_engine_shared_miss_abort(struct ocf_request *req);
 
 /**
 * @brief Check if the OCF request is mapped to cache (lookup cache)

@@ -89,8 +89,10 @@ static void _ocf_backfill_complete(struct ocf_request *req, int error)
 	}
 
 	if (error) {
-		if (req->shared_miss)
-			ocf_engine_shared_miss_invalidate(req, written);
+		if (req->shared_miss && written)
+			ocf_engine_shared_miss_invalidate(req);
+		else if (req->shared_miss)
+			ocf_engine_shared_miss_abort(req);
 		else
 			ocf_engine_invalidate(req);
 	} else {
