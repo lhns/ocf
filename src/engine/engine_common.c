@@ -635,17 +635,24 @@ static int _ocf_engine_shared_miss_abort_do(struct ocf_request *req)
 }
 
 /*
- * Error path of a shared read miss, in place of ocf_engine_invalidate().
- * @written: a cache write may have been issued (backfill error) or the core
- * read failed: purge the range. Otherwise nothing reached the cache (no
- * backfill buffer), so valid bits stay as they are; a purge would only drop
+ * Error path of a shared read miss, in place of ocf_engine_invalidate(), when
+ * a cache write may have been issued (backfill error) or the core read failed:
+ * purge the range.
+ */
+void ocf_engine_shared_miss_invalidate(struct ocf_request *req)
+{
+	ocf_queue_push_req_cb(req, _ocf_engine_shared_miss_invalidate_do,
+			OCF_QUEUE_ALLOW_SYNC | OCF_QUEUE_PRIO_HIGH);
+}
+
+/*
+ * Error path of a shared read miss when nothing reached the cache (no
+ * backfill buffer): valid bits stay as they are; a purge would only drop
  * sectors other holders backfilled.
  */
-void ocf_engine_shared_miss_invalidate(struct ocf_request *req, bool written)
+void ocf_engine_shared_miss_abort(struct ocf_request *req)
 {
-	ocf_queue_push_req_cb(req, written ?
-			_ocf_engine_shared_miss_invalidate_do :
-			_ocf_engine_shared_miss_abort_do,
+	ocf_queue_push_req_cb(req, _ocf_engine_shared_miss_abort_do,
 			OCF_QUEUE_ALLOW_SYNC | OCF_QUEUE_PRIO_HIGH);
 }
 
