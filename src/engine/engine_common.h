@@ -197,6 +197,10 @@ bool ocf_engine_map_all_sec_valid(struct ocf_request *req, uint32_t line)
  *
  * @param req OCF request
  *
+ * @note Call it without a hash-bucket lock: the cleaner allocates and submits
+ *	I/O. The request's own cache line locks keep its lines mapped, and the
+ *	cleaner checks again which of them are dirty before reading them.
+ *
  * @note After successful cleaning:
  *	- Dirty status bits in request info will be cleared
  *	- Request will be pushed front, <B>IO interface need to be set</B>

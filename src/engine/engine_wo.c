@@ -72,12 +72,9 @@ static int ocf_read_wo_cache_do(struct ocf_request *req)
 		s = ocf_map_line_start_block(req, line);
 		e = ocf_map_line_end_block(req, line);
 
-		ocf_hb_cline_prot_lock_rd(&cache->metadata.lock,
-				req->lock_idx, entry->core_id,
-				entry->core_line);
-
 		/* if cacheline mapping is not sequential, send cache IO to
-		 * previous cacheline(s) */
+		 * previous cacheline(s); the map is the request's own, and
+		 * nothing is submitted under the bucket lock */
 		phys_prev = phys_curr;
 		if (entry->status != LOOKUP_MISS)
 			phys_curr = entry->coll_idx;
@@ -85,6 +82,10 @@ static int ocf_read_wo_cache_do(struct ocf_request *req)
 			ocf_read_wo_cache_io(req, io_start, offset - io_start);
 			io = false;
 		}
+
+		ocf_hb_cline_prot_lock_rd(&cache->metadata.lock,
+				req->lock_idx, entry->core_id,
+				entry->core_line);
 
 		/* try to seek directly to the last block */
 		if (entry->status == LOOKUP_MISS) {
