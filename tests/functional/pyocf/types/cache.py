@@ -320,18 +320,14 @@ class Cache:
         self.started = True
         self.owner.caches.append(self)
 
-    def set_flush_skip(self, enabled: bool):
-        self.owner.lib.ocf_cache_set_flush_skip(self.cache_handle, enabled)
-
-    def get_flush_skip(self):
-        """Returns (enabled, flushes_forwarded, flushes_skipped)"""
-        enabled = c_bool()
+    def get_flush_skip_stats(self):
+        """Returns (flushes_forwarded, flushes_skipped)"""
         forwarded = c_uint64()
         skipped = c_uint64()
-        self.owner.lib.ocf_cache_get_flush_skip(
-            self.cache_handle, byref(enabled), byref(forwarded), byref(skipped)
+        self.owner.lib.ocf_cache_get_flush_skip_stats(
+            self.cache_handle, byref(forwarded), byref(skipped)
         )
-        return bool(enabled.value), forwarded.value, skipped.value
+        return forwarded.value, skipped.value
 
     def get_shared_read_miss_stats(self):
         """Returns {locked, restarted, gen_skipped, unmapped}"""
@@ -1229,10 +1225,8 @@ lib.ocf_stats_collect_part_cache.argtypes = [
     c_void_p,
 ]
 lib.ocf_stats_collect_part_cache.restype = c_int
-lib.ocf_cache_set_flush_skip.argtypes = [c_void_p, c_bool]
-lib.ocf_cache_set_flush_skip.restype = None
-lib.ocf_cache_get_flush_skip.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p]
-lib.ocf_cache_get_flush_skip.restype = None
+lib.ocf_cache_get_flush_skip_stats.argtypes = [c_void_p, c_void_p, c_void_p]
+lib.ocf_cache_get_flush_skip_stats.restype = None
 lib.ocf_cache_get_shared_read_miss_stats.argtypes = [c_void_p, c_void_p]
 lib.ocf_cache_get_shared_read_miss_stats.restype = None
 lib.ocf_mngt_cache_set_fallback_pt_error_threshold.argtypes = [c_void_p, c_uint32]

@@ -299,28 +299,19 @@ void ocf_cache_set_priv(ocf_cache_t cache, void *priv);
 void *ocf_cache_get_priv(ocf_cache_t cache);
 
 /**
- * @brief Enable or disable skipping of core flushes (runtime only)
+ * @brief Get core flush skipping counters (runtime only)
  *
- * When enabled, a flush is not forwarded to a core if no write or discard
- * reached that core since its last successful flush. Never persisted: off
- * after every cache start or load.
- *
- * @param[in] cache Cache object
- * @param[in] enabled New state
- */
-void ocf_cache_set_flush_skip(ocf_cache_t cache, bool enabled);
-
-/**
- * @brief Get core flush skipping state and counters (runtime only)
+ * Core flush skipping is always on: the core leg of a flush is skipped when
+ * no counted core write or discard completed since the last successful flush
+ * of that core. The first flush after cache start, load or core add is
+ * forwarded. Counters are RAM only, since cache start or load.
  *
  * @param[in] cache Cache object
- * @param[out] enabled Switch state (optional)
- * @param[out] forwarded Flushes forwarded to a core since cache start
- *	(optional)
+ * @param[out] forwarded Flushes forwarded to a core (optional)
  * @param[out] skipped Flushes not forwarded to a core (optional)
  */
-void ocf_cache_get_flush_skip(ocf_cache_t cache, bool *enabled,
-		uint64_t *forwarded, uint64_t *skipped);
+void ocf_cache_get_flush_skip_stats(ocf_cache_t cache, uint64_t *forwarded,
+		uint64_t *skipped);
 
 /**
  * @brief Shared read-miss lock counters (runtime only, since cache start)

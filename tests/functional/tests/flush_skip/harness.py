@@ -94,7 +94,6 @@ class Harness:
         self,
         ctx,
         cache_mode=CacheMode.WB,
-        flush_skip=True,
         error_core=None,
         error_cache=None,
         seq_cutoff=None,
@@ -111,7 +110,6 @@ class Harness:
         type(self)._counter += 1
         self.ctx = ctx
         self.cache_mode = cache_mode
-        self.flush_skip = flush_skip
         self.cache_kwargs = cache_kwargs
         self.seq_cutoff = seq_cutoff
         self.cleaner = cleaner
@@ -161,7 +159,6 @@ class Harness:
         if not self.cleaner:
             # not disable_cleaner: attaching a device later crashes OCF (pre-existing)
             self.cache.set_cleaning_policy(CleaningPolicy.NOP)
-        self.cache.set_flush_skip(self.flush_skip)
         self.core = Core.using_device(self.core_dev, name=self.core_name)
         self.cache.add_core(self.core)
         if self.seq_cutoff:
@@ -216,8 +213,7 @@ class Harness:
 
     def counters(self):
         """(forwarded, skipped)"""
-        _, fwd, skp = self.cache.get_flush_skip()
-        return fwd, skp
+        return self.cache.get_flush_skip_stats()
 
     def set_class_mode(self, class_id, mode, name=None, max_size=100):
         self.cache.configure_partition(

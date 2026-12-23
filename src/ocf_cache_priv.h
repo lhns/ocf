@@ -110,9 +110,8 @@ struct ocf_cache {
 	env_atomic flush_in_progress;
 	env_mutex flush_mutex;
 
-	/* Core flush skipping, see ocf_core_flush_skip_check(). RAM only:
-	 * never stored in metadata, off after every start/load. */
-	env_atomic flush_skip_enabled;
+	/* Core flush skipping counters, see ocf_core_flush_skip_check().
+	 * RAM only: never stored in metadata. */
 	env_atomic64 flushes_forwarded;
 	env_atomic64 flushes_skipped;
 

@@ -111,8 +111,7 @@ void ocf_core_flush_skip_write_done(ocf_core_t core)
 /*
  * Returns true when the core leg of a flush may be skipped. Otherwise the flush
  * must be forwarded and, if it succeeds, ocf_core_flush_skip_flushed(core, *gen)
- * must be called. Tracking runs regardless of the switch, which only gates
- * skipping.
+ * must be called.
  */
 bool ocf_core_flush_skip_check(ocf_core_t core, uint64_t *gen)
 {
@@ -122,7 +121,7 @@ bool ocf_core_flush_skip_check(ocf_core_t core, uint64_t *gen)
 
 	*gen = done;
 
-	if (env_atomic_read(&cache->flush_skip_enabled) && done == flushed) {
+	if (done == flushed) {
 		env_atomic64_inc(&cache->flushes_skipped);
 		return true;
 	}

@@ -17,11 +17,9 @@ import sys
 T = "\t"
 
 MUTANTS = {
-    # skip every flush while the switch is on
+    # skip every flush
     "always_skip": [
-        ("ocf_core.c",
-         "env_atomic_read(&cache->flush_skip_enabled) && done == flushed",
-         "env_atomic_read(&cache->flush_skip_enabled)"),
+        ("ocf_core.c", "if (done == flushed) {", "if (1) {"),
     ],
     # a "dirty" flag cleared when a flush completes, instead of done/flushed
     "flag_clear_on_completion": [
