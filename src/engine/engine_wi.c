@@ -123,10 +123,8 @@ static int _ocf_write_wi_core_write(struct ocf_request *req)
 	ocf_req_get(req);
 
 	if (req->info.dirty_any) {
-		ocf_hb_req_prot_lock_rd(req);
 		/* Need to clean, start it */
 		ocf_engine_clean(req);
-		ocf_hb_req_prot_unlock_rd(req);
 
 		/* The processing shall be resumed once the async cleaning
 		   ends */

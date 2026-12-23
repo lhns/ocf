@@ -124,6 +124,12 @@ void ocf_hb_id_prot_lock_wr(struct ocf_metadata_lock *metadata_lock,
 void ocf_hb_id_prot_unlock_wr(struct ocf_metadata_lock *metadata_lock,
 		unsigned lock_idx, ocf_cache_line_t hash);
 
+/*
+ * Hash-bucket lock waiters busy-wait. A holder must not submit I/O or sleep on
+ * anything that can depend on a waiter: the waiter's plugged requests are not
+ * dispatched while it spins (a blk-wbt token, a tag).
+ */
+
 /* Caller must hold global metadata read lock when acquiring naked hash bucket
  * lock.
  */

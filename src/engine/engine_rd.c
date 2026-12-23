@@ -154,12 +154,8 @@ static int _ocf_read_generic_do(struct ocf_request *req)
 
 	if (ocf_engine_is_miss(req)) {
 		if (req->info.dirty_any) {
-			ocf_hb_req_prot_lock_rd(req);
-
 			/* Request is dirty need to clean request */
 			ocf_engine_clean(req);
-
-			ocf_hb_req_prot_unlock_rd(req);
 
 			/* We need to clean request before processing, return */
 			ocf_req_put(req);
