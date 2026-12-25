@@ -619,7 +619,7 @@ bool ocf_alock_is_sole_rd_miss(struct ocf_alock *alock,
  * so need to check lock state under a common lock.
  */
 void ocf_alock_waitlist_remove_entry(struct ocf_alock *alock,
-	struct ocf_request *req, ocf_cache_line_t entry, int i, int rw)
+	struct ocf_request *req, ocf_cache_line_t entry, int i)
 {
 	uint32_t idx = _WAITERS_LIST_ITEM(entry);
 	struct ocf_alock_waiters_list *lst = &alock->waiters_lsts[idx];

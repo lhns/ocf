@@ -35,7 +35,7 @@ from pyocf.types.data import Data
 from pyocf.types.io import IoDir
 from pyocf.types.logger import LogLevel, DefaultLogger
 from pyocf.types.shared import OcfErrorCode, SeqCutOffPolicy
-from pyocf.types.volume import RamVolume, Volume
+from pyocf.types.volume import RamVolume
 from pyocf.types.volume_core import CoreVolume
 from pyocf.types.volume_cache import CacheVolume
 from pyocf.types.volume_gate import GateVolume
@@ -582,7 +582,7 @@ def test_core_read_error_sole_miss_unmaps(mkrig, mode):
     assert bad.err != 0
     assert r.cline(4) == -1, "line with no valid sector must be unmapped"
     assert r.counters()["unmapped"] == 1
-    sc = r.check()
+    r.check()
     assert r.core_reads() >= 1
 
 
@@ -830,7 +830,7 @@ def test_hit_line_not_marked_valid_after_purge(mkrig, mode):
     mark its L0 sectors valid afterwards.
     """
     r = mkrig(mode=mode)
-    L0, L1 = 10, 11
+    L0 = 10
     b0 = L0 * LINE
     r.expect(r.read(b0 + 48 * KiB, 16 * KiB).wait())     # L0 sectors 48..64 KiB valid, clean
     r.settle()
@@ -1544,7 +1544,7 @@ def test_cache_stop_with_shared_misses_mid_backfill(mkrig, mode, release):
     r.hold_core_reads()
     r.hold_backfill()
     ms = [r.read(base + 8 * KiB + k * 4 * KiB, 8 * KiB) for k in range(4)]
-    held = r.wait_core_held(4)
+    r.wait_core_held(4)
     r.core_gate.stop_holding()
     r.core_gate.release_all()
     r.wait_cache_held(4)                                 # backfills in flight
@@ -1615,7 +1615,7 @@ def _flush_in_thread(r, box):
 def test_wb_dirty_neighbour_goes_exclusive(mkrig):
     """Misses whose range has a dirty line take it exclusively, one at a time; clean ones share"""
     r = mkrig(mode=CacheMode.WB)
-    L0, L1 = 60, 61
+    L0 = 60
     b0 = L0 * LINE
     r.expect(r.read(b0, 8 * KiB).wait())                    # L0 clean
     r.swrite(b0 + LINE, pattern(61, (b0 + LINE) // SEC, 4 * KiB // SEC))   # L1 dirty

@@ -132,7 +132,7 @@ err:
 		if (unlikely(entry == OUT_OF_RANGE))
 			continue;
 
-		ocf_alock_waitlist_remove_entry(alock, req, entry, i, OCF_WRITE);
+		ocf_alock_waitlist_remove_entry(alock, req, entry, i);
 	}
 
 	return ret;

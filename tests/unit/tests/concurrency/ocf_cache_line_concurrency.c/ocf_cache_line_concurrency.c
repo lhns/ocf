@@ -86,9 +86,9 @@ int __wrap_ocf_alock_init(struct ocf_alock **self, unsigned num_entries,
 }
 
 void __wrap_ocf_alock_waitlist_remove_entry(struct ocf_alock *alock,
- struct ocf_request *req, ocf_cache_line_t entry, int i, int rw)
+ struct ocf_request *req, ocf_cache_line_t entry, int i)
 {
-	ocf_alock_waitlist_remove_entry(alock, req, entry, i, rw);
+	ocf_alock_waitlist_remove_entry(alock, req, entry, i);
 }
 
 void __wrap_ocf_alock_deinit(struct ocf_alock **self)
