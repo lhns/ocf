@@ -111,13 +111,15 @@ struct ocf_cache {
 	env_mutex flush_mutex;
 
 	/* Core flush skipping counters, see ocf_core_flush_skip_check().
-	 * RAM only: never stored in metadata. */
+	 * RAM only: never stored in metadata.
+	 */
 	env_atomic64 flushes_forwarded;
 	env_atomic64 flushes_skipped;
 
 	/* Shared read-miss line lock (see ocf_engine_shared_read_miss()):
 	 * bumped by every failed backfill cache write; a shared read miss
-	 * does not set valid bits if it moved since its own backfill submit */
+	 * does not set valid bits if it moved since its own backfill submit
+	 */
 	env_atomic backfill_err_gen;
 	struct ocf_shared_read_miss_stats {
 		env_atomic64 locked;

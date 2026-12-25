@@ -88,7 +88,8 @@ int ocf_req_async_lock_rd(struct ocf_alock *c,
 /**
  * @brief Lock OCF request for a shared read miss (OCF_ALOCK_RD_MISS): shared
  *	with other shared read misses, exclusive against readers and writers.
- *	Unlocked with ocf_req_unlock_rd(). Same returns as ocf_req_async_lock_rd().
+ *	Unlocked with ocf_req_unlock_rd(). Same returns as
+ *	ocf_req_async_lock_rd().
  */
 int ocf_req_async_lock_rd_miss(struct ocf_alock *c,
 		struct ocf_request *req, ocf_req_async_lock_cb cmpl);

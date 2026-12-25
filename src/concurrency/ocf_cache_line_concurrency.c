@@ -60,8 +60,10 @@ static int ocf_cl_lock_line_fast(struct ocf_alock *alock,
 			}
 		} else {
 			if (rw == OCF_READ ?
-					ocf_alock_trylock_entry_rd_idle(alock, entry) :
-					ocf_alock_trylock_entry_rd_miss_idle(alock, entry)) {
+					ocf_alock_trylock_entry_rd_idle(
+						alock, entry) :
+					ocf_alock_trylock_entry_rd_miss_idle(
+						alock, entry)) {
 				/* cache entry locked */
 				ocf_alock_mark_index_locked(alock, req, i, true);
 			} else {
@@ -122,7 +124,8 @@ static int ocf_cl_lock_line_slow(struct ocf_alock *alock,
 				goto err;
 			}
 		} else {
-			if (!ocf_alock_lock_one_rd(alock, entry, rw, cmpl, req, i)) {
+			if (!ocf_alock_lock_one_rd(alock, entry, rw, cmpl,
+					req, i)) {
 				/* lock not acquired and not added to wait list */
 				ret = -OCF_ERR_NO_MEM;
 				goto err;
@@ -138,7 +141,7 @@ err:
 			continue;
 
 		entry = ocf_cl_lock_line_get_entry(alock, req, i);
-		ocf_alock_waitlist_remove_entry(alock, req, entry, i, rw);
+		ocf_alock_waitlist_remove_entry(alock, req, entry, i);
 	}
 
 	return ret;

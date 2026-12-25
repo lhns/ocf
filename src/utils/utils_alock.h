@@ -120,7 +120,7 @@ bool ocf_alock_lock_one_rd(struct ocf_alock *alock,
 		ocf_req_async_lock_cb cmpl, void *req, uint32_t idx);
 
 void ocf_alock_waitlist_remove_entry(struct ocf_alock *alock,
-	struct ocf_request *req, ocf_cache_line_t entry, int i, int rw);
+	struct ocf_request *req, ocf_cache_line_t entry, int i);
 
 bool ocf_alock_trylock_entry_rd_idle(struct ocf_alock *alock,
 		ocf_cache_line_t entry);

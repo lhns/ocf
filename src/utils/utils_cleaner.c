@@ -743,7 +743,8 @@ static void _ocf_cleaner_abort_chain(struct ocf_request *req, int err)
 		req->cleaner_next = NULL;
 
 		/* Completing may free the master, but only after the last
-		 * request of the chain, which keeps it alive */
+		 * request of the chain, which keeps it alive
+		 */
 		_ocf_cleaner_complete_req(req);
 		_ocf_cleaner_dealloc_req(req);
 	}
@@ -808,8 +809,8 @@ void ocf_cleaner_fire(struct ocf_cache *cache,
 	uint32_t count = attribs->count, curr = 0;
 	/*
 	 * Max cache lines per request: 1024 if over 4096 lines are to be
-	 * cleaned, otherwise 128 (also the low memory fallback). The split is
-	 * kept from upstream. The requests of one call run in sequence.
+	 * cleaned, otherwise 128 (also the low memory fallback). The requests
+	 * of one call run in sequence.
 	 */
 	uint32_t max = _ocf_cleaner_get_req_max_count(count, false);
 	/*

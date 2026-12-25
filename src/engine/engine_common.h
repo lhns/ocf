@@ -241,7 +241,7 @@ int ocf_engine_prepare_clines(struct ocf_request *req);
 
 enum ocf_shared_miss_exit {
 	OCF_SHARED_MISS_BACKFILLED,	/* backfill written: set valid bits */
-	OCF_SHARED_MISS_FAILED,		/* core read or backfill failed: purge */
+	OCF_SHARED_MISS_FAILED,		/* core read/backfill failed: purge */
 	OCF_SHARED_MISS_RESTART,	/* no data: valid bits unchanged */
 };
 

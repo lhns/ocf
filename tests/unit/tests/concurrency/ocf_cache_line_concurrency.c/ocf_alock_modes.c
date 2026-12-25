@@ -91,9 +91,9 @@ int __wrap_ocf_alock_init(struct ocf_alock **self, unsigned num_entries,
 }
 
 void __wrap_ocf_alock_waitlist_remove_entry(struct ocf_alock *alock,
- struct ocf_request *req, ocf_cache_line_t entry, int i, int rw)
+ struct ocf_request *req, ocf_cache_line_t entry, int i)
 {
-	ocf_alock_waitlist_remove_entry(alock, req, entry, i, rw);
+	ocf_alock_waitlist_remove_entry(alock, req, entry, i);
 }
 
 void __wrap_ocf_alock_deinit(struct ocf_alock **self)
@@ -820,7 +820,7 @@ static void alock_is_sole_rd_miss(void **state)
 /* A queued waiter is abandoned (the request's lock attempt failed elsewhere) */
 static void abandon(struct ocf_alock *c, struct dreq *d)
 {
-	ocf_alock_waitlist_remove_entry(c, &d->r, d->line, 0, d->mode);
+	ocf_alock_waitlist_remove_entry(c, &d->r, d->line, 0);
 	/* the lock attempt's own bookkeeping, as in ocf_alock_lock() on error */
 	env_atomic_set(&d->r.lock_remaining, 0);
 	env_atomic_dec(&c->waiting);
@@ -890,14 +890,14 @@ static void alock_remove_middle_and_granted(void **state)
 	ORDER(&a, &c3);
 
 	/* a is granted: removing it is an unlock */
-	ocf_alock_waitlist_remove_entry(c, &a.r, 15, 0, OCF_READ);
+	ocf_alock_waitlist_remove_entry(c, &a.r, 15, 0);
 	a.released = true;
 	assert_int_equal(lbyte(c, 15), BYTE_RD(1));
 	assert_false(ocf_alock_is_index_locked(c, &a.r, 0));
 	dunlock(c, &c3);
 
 	/* removing a request that is not queued is harmless */
-	ocf_alock_waitlist_remove_entry(c, &b.r, 15, 0, OCF_WRITE);
+	ocf_alock_waitlist_remove_entry(c, &b.r, 15, 0);
 	assert_int_equal(lbyte(c, 15), BYTE_IDLE);
 
 	det_fini(c);

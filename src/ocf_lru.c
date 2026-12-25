@@ -522,7 +522,8 @@ static inline ocf_cache_line_t lru_req_next_cline(struct ocf_request *req,
 	 * runs under shared access). While the cleaner waits, requests that
 	 * hold or get the lock before it may still invalidate or clean the
 	 * line; _ocf_cleaner_check_map() rechecks the mapping and dirty state
-	 * once the lock is granted. */
+	 * once the lock is granted.
+	 */
 	if (ocf_cache_line_are_waiters(c, cline)) {
 		_lru_unlock_hash(iter, t_core_id, t_core_line);
 		goto line_unlock_wr;
@@ -780,7 +781,8 @@ static void ocf_lru_invalidate(ocf_cache_t cache, ocf_cache_line_t cline,
 
 	/* A mapped line with no valid sector (left by a failed request while
 	 * another waited on it, or never filled) was already uncounted when
-	 * it lost its last valid sector, or was never counted */
+	 * it lost its last valid sector, or was never counted
+	 */
 	if (!was_valid)
 		return;
 
