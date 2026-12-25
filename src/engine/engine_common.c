@@ -449,7 +449,8 @@ static bool ocf_engine_shared_read_miss(struct ocf_request *req)
 
 /* Lines mapped by this request come write locked from eviction or the free
  * list (ocf_lru_req_clines). Downgrade them in place: released, an idle and
- * never valid line could be evicted before the request relocks it. */
+ * never valid line could be evicted before the request relocks it.
+ */
 static void ocf_engine_downgrade_remapped(struct ocf_request *req)
 {
 	struct ocf_alock *c = ocf_cache_line_concurrency(req->cache);
@@ -501,7 +502,8 @@ static void ocf_engine_shared_miss_lock_error(struct ocf_request *req)
 
 /* Clear the valid bits of the request's range, as ocf_engine_invalidate()
  * does, but keep the lines mapped: other shared holders may still backfill
- * into them. Caller holds the request's hash bucket write lock. */
+ * into them. Caller holds the request's hash bucket write lock.
+ */
 static void ocf_engine_shared_miss_purge(struct ocf_request *req)
 {
 	struct ocf_cache *cache = req->cache;
@@ -515,7 +517,8 @@ static void ocf_engine_shared_miss_purge(struct ocf_request *req)
 		line = req->map[i].coll_idx;
 
 		/* Cannot happen: making a line dirty takes the exclusive
-		 * lock. Never drop data not yet on the core. */
+		 * lock. Never drop data not yet on the core.
+		 */
 		if (metadata_test_dirty(cache, line))
 			continue;
 
@@ -530,7 +533,8 @@ static void ocf_engine_shared_miss_purge(struct ocf_request *req)
 /* Set valid bits only on the lines this request's backfill wrote. A line it
  * found fully valid (LOOKUP_HIT) is not written (_ocf_backfill_do), and its
  * sectors may since have been purged by another shared miss whose failed cache
- * write left them indeterminate. Caller holds the hash bucket write lock. */
+ * write left them indeterminate. Caller holds the hash bucket write lock.
+ */
 static void ocf_engine_shared_miss_set_valid(struct ocf_request *req)
 {
 	struct ocf_cache *cache = req->cache;
@@ -667,7 +671,8 @@ static int lock_clines(struct ocf_request *req)
 		int lock;
 
 		/* Set before the lock: a grant may resume the request on
-		 * another thread before this returns */
+		 * another thread before this returns
+		 */
 		req->shared_miss = true;
 		ocf_engine_downgrade_remapped(req);
 		lock = ocf_req_async_lock_rd_miss(c, req,

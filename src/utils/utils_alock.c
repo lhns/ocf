@@ -302,7 +302,8 @@ static inline uint8_t ocf_alock_first_state(int mode)
 }
 
 /* State once one more holder of @mode joins state @v; IDLE if it cannot
- * (exclusive, other class, or the class count is full) */
+ * (exclusive, other class, or the class count is full)
+ */
 static inline uint8_t ocf_alock_join_state(uint8_t v, int mode)
 {
 	uint8_t cls = (mode == OCF_ALOCK_RD_MISS) ?
@@ -369,7 +370,8 @@ bool ocf_alock_trylock_entry_rd_miss_idle(struct ocf_alock *alock,
 }
 
 /* Join the current holders in @mode if compatible. Caller holds the entry's
- * waiters list lock; cmpxchg because a fast path may take an idle entry. */
+ * waiters list lock; cmpxchg because a fast path may take an idle entry.
+ */
 static inline bool ocf_alock_trylock_entry_join(struct ocf_alock *alock,
 		ocf_cache_line_t entry, int mode)
 {
@@ -441,7 +443,8 @@ static void ocf_alock_set_and_grant(struct ocf_alock *alock,
 		waiter = list_entry(iter, struct ocf_alock_waiter, item);
 		list_del(iter);
 
-		ocf_alock_mark_index_locked(alock, waiter->req, waiter->idx, true);
+		ocf_alock_mark_index_locked(alock, waiter->req, waiter->idx,
+				true);
 		ocf_alock_entry_locked(alock, waiter->req, waiter->cmpl);
 
 		env_allocator_del(alock->allocator, waiter);
@@ -472,7 +475,8 @@ static bool ocf_alock_lock_one(struct ocf_alock *alock,
 	ocf_alock_waitlist_lock(alock, entry, flags);
 
 	/* Join the holders only if no one waits: a queued writer or reader
-	 * of the other class goes first */
+	 * of the other class goes first
+	 */
 	if (ocf_alock_waitlist_is_empty_locked(alock, entry) &&
 			ocf_alock_trylock_entry_join(alock, entry, mode)) {
 		goto unlock;

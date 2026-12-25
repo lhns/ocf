@@ -707,7 +707,8 @@ void ocf_forward_end(ocf_forward_token_t token, int error)
 
 	/* Ends of one forward can run concurrently (e.g. one bio per part),
 	 * so keep the first error atomically; a success must not overwrite
-	 * it. The *_remaining decrement orders it before the last end. */
+	 * it. The *_remaining decrement orders it before the last end.
+	 */
 	if (token & 1) {
 		if (error)
 			env_atomic_cmpxchg(&req->cache_error, 0, error);
@@ -717,12 +718,14 @@ void ocf_forward_end(ocf_forward_token_t token, int error)
 			env_atomic_cmpxchg(&req->core_error, 0, error);
 
 		/* Before the upper request can complete, so that a flush
-		 * issued after that completion sees the write */
+		 * issued after that completion sees the write
+		 */
 		if (req->core_write_counted)
 			ocf_core_flush_skip_write_done(req->core);
 
 		/* A forward can end several times (e.g. composite volume), so
-		 * the flush counts only on the last end, if none failed */
+		 * the flush counts only on the last end, if none failed
+		 */
 		if (env_atomic_dec_return(&req->core_remaining) == 0) {
 			if (req->flush_skip_track) {
 				req->flush_skip_track = false;

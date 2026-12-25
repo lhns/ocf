@@ -105,7 +105,8 @@ void set_cache_line_invalid(struct ocf_cache *cache, uint8_t start_bit,
 }
 
 /* Clear valid bits like set_cache_line_invalid(), but never unmap the line:
- * other holders of its shared lock may still backfill into it */
+ * other holders of its shared lock may still backfill into it
+ */
 void set_cache_line_invalid_keep_mapped(struct ocf_cache *cache,
 		uint8_t start_bit, uint8_t end_bit, struct ocf_request *req,
 		uint32_t map_idx)

@@ -74,7 +74,8 @@ static int ocf_read_wo_cache_do(struct ocf_request *req)
 
 		/* if cacheline mapping is not sequential, send cache IO to
 		 * previous cacheline(s); the map is the request's own, and
-		 * nothing is submitted under the bucket lock */
+		 * nothing is submitted under the bucket lock
+		 */
 		phys_prev = phys_curr;
 		if (entry->status != LOOKUP_MISS)
 			phys_curr = entry->coll_idx;

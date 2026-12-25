@@ -98,7 +98,8 @@ ocf_core_state_t ocf_core_get_state(ocf_core_t core)
 void ocf_core_flush_skip_init(ocf_core_t core)
 {
 	/* Start "dirty": the first flush after load/add/insert is forwarded,
-	 * the drive may hold unflushed direct writes we know nothing about. */
+	 * the drive may hold unflushed direct writes we know nothing about.
+	 */
 	env_atomic64_set(&core->flush_skip_done, 1);
 	env_atomic64_set(&core->flush_skip_flushed, 0);
 }
@@ -110,8 +111,8 @@ void ocf_core_flush_skip_write_done(ocf_core_t core)
 
 /*
  * Returns true when the core leg of a flush may be skipped. Otherwise the flush
- * must be forwarded and, if it succeeds, ocf_core_flush_skip_flushed(core, *gen)
- * must be called.
+ * must be forwarded and, if it succeeds, ocf_core_flush_skip_flushed(core,
+ * *gen) must be called.
  */
 bool ocf_core_flush_skip_check(ocf_core_t core, uint64_t *gen)
 {
@@ -137,7 +138,8 @@ void ocf_core_flush_skip_flushed(ocf_core_t core, uint64_t gen)
 	uint64_t prev;
 
 	while (cur < gen) {
-		prev = env_atomic64_cmpxchg(&core->flush_skip_flushed, cur, gen);
+		prev = env_atomic64_cmpxchg(&core->flush_skip_flushed,
+				cur, gen);
 		if (prev == cur)
 			break;
 		cur = prev;
@@ -287,7 +289,9 @@ static inline ocf_req_cache_mode_t _ocf_core_req_resolve_fast_mode(
 			break;
 	}
 
-	/* The fast write path writes back; other modes' writes take their engine */
+	/* The fast write path writes back; other modes' writes take their
+	 * engine
+	 */
 	if (!cache->use_submit_io_fast || req->rw == OCF_WRITE)
 		return ocf_req_cache_mode_max;
 

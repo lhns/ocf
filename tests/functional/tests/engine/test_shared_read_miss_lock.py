@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 """
-Shared read-miss lock: a read miss on clean
-lines takes its line locks shared, so concurrent misses on one line read the
-core in parallel. See the patch and analyses/opencas-lock-granularity (4.10).
+Shared read-miss lock: a read miss on clean lines takes its line locks shared,
+so concurrent misses on one line read the core in parallel.
 
 The cache and core volumes are GateVolumes, so a test can hold core reads and
 backfill writes and have several requests overlap. After each case the
@@ -261,7 +260,8 @@ class Rig:
         return self.cache_gate.held_ios(lambda rw, a, n: rw == W and a >= self.data_off)
 
     def wait_cache_held(self, n, timeout=10.0):
-        return self.cache_gate.wait_held(n, lambda rw, a, nb: rw == W and a >= self.data_off, timeout)
+        return self.cache_gate.wait_held(
+            n, lambda rw, a, nb: rw == W and a >= self.data_off, timeout)
 
     def lines_state(self, core_line):
         """(cache line, lock byte) of a mapped core line"""
@@ -327,7 +327,8 @@ class Rig:
         exp = bytes(self.shadow)
         if got != exp:
             i = next(i for i in range(len(exp)) if got[i] != exp[i])
-            raise AssertionError("%s differs from the model at byte %d (sector %d)" % (what, i, i // SEC))
+            raise AssertionError(
+                "%s differs from the model at byte %d (sector %d)" % (what, i, i // SEC))
 
 
 @pytest.fixture(params=[CacheMode.WT, CacheMode.WB], ids=["wt", "wb"])
@@ -347,7 +348,6 @@ def mkrig(ctx):
     yield make
     for r in rigs:
         r.finish()
-
 
 
 def core_data_range(r):
@@ -445,7 +445,9 @@ def test_write_behind_miss(mkrig, mode):
     assert not rd.done
     r.core_gate.stop_holding()
     r.core_gate.release(held[0])
-    m.wait(); w.wait(); rd.wait()
+    m.wait()
+    w.wait()
+    rd.wait()
     r.settle()
     assert m.err == 0 and w.err == 0
     assert rd.err == 0 and rd.data() == wdata, "read after the write saw stale data"
@@ -500,7 +502,8 @@ def test_miss_behind_write_wb_sector_overlap(mkrig):
     r.wait_lock_waiting(1)
     r.cache_gate.stop_holding()
     r.cache_gate.release_all()
-    w.wait(); m.wait()
+    w.wait()
+    m.wait()
     r.settle()
     assert m.err == 0
     assert m.data() == bytes(r.shadow[base:base + 16 * KiB])
@@ -522,7 +525,8 @@ def test_partial_hit_with_concurrent_miss(mkrig, mode):
     c = r.counters()
     assert c["locked"] >= 3
     r.drain()
-    r.expect(a); r.expect(b)
+    r.expect(a)
+    r.expect(b)
     r.check()
 
 
@@ -592,7 +596,8 @@ def test_core_read_error_both_fail(mkrig, mode):
     r.core_gate.stop_holding()
     r.core_gate.release(held[0], error=True)
     r.core_gate.release(held[1], error=True)
-    a.wait(); b.wait()
+    a.wait()
+    b.wait()
     r.settle()
     assert a.err != 0 and b.err != 0
     assert r.cline(4) == -1
@@ -602,7 +607,8 @@ def test_core_read_error_both_fail(mkrig, mode):
 
 # ---------------------------------------------------------------- case 7
 
-@pytest.mark.parametrize("order", ["a_fails_then_b_done", "b_done_then_a_fails", "a_fails_before_b_backfill"])
+@pytest.mark.parametrize(
+    "order", ["a_fails_then_b_done", "b_done_then_a_fails", "a_fails_before_b_backfill"])
 def test_backfill_error_vs_concurrent_backfill(mkrig, mode, order):
     r = mkrig(mode=mode)
     base = 7 * LINE
@@ -631,10 +637,12 @@ def test_backfill_error_vs_concurrent_backfill(mkrig, mode, order):
         else:
             r.cache_gate.release(ws[1])
             r.cache_gate.release(ws[0], error=True)
-    a.wait(); b.wait()
+    a.wait()
+    b.wait()
     r.cache_gate.stop_holding()
     r.settle()
-    r.expect(a); r.expect(b)
+    r.expect(a)
+    r.expect(b)
     c = r.counters()
     lc = r.cline(7)
     if order == "a_fails_before_b_backfill":
@@ -657,10 +665,9 @@ def test_backfill_error_vs_concurrent_backfill(mkrig, mode, order):
 # ---------------------------------------------------------------- case 8
 
 
-
 def fill_cache(r, nlines_core):
-    for l in range(nlines_core):
-        r.expect(r.read(l * LINE, LINE).wait())
+    for ln in range(nlines_core):
+        r.expect(r.read(ln * LINE, LINE).wait())
     r.settle()
 
 
@@ -673,20 +680,20 @@ def test_cache_full_concurrent_misses(mkrig, mode, capfd):
     assert sc["mapped_valid"] == nl, "cache not full: %r (%d lines)" % (sc, nl)
     capfd.readouterr()
     # fresh core lines that are not cached any more
-    fresh = [l for l in range(128) if r.cline(l) < 0][:6]
+    fresh = [ln for ln in range(128) if r.cline(ln) < 0][:6]
     N = 6
     r.hold_core_reads()
     hot = fresh[0]
     reqs = [r.read(hot * LINE + k * 8 * KiB, 8 * KiB) for k in range(N)]
     r.wait_core_held(N)
-    others = [r.read(l * LINE, 8 * KiB) for l in fresh[1:4]]
+    others = [r.read(ln * LINE, 8 * KiB) for ln in fresh[1:4]]
     r.wait_core_held(N + 3)
     cl, lock = r.lines_state(hot)
     assert cl >= 0
     assert lock == RD_MISS | N, \
         "line must be held by %d shared-miss holders, lock byte %#x" % (N, lock)
     # more evictions meanwhile must not take the held lines
-    more = [r.read(l * LINE, 8 * KiB) for l in range(120, 128) if r.cline(l) < 0][:4]
+    more = [r.read(ln * LINE, 8 * KiB) for ln in range(120, 128) if r.cline(ln) < 0][:4]
     time.sleep(0.1)
     assert r.cline(hot) == cl, "eviction took a line held by a shared miss"
     r.drain()
@@ -720,7 +727,9 @@ def test_fairness_writer_between_readers(mkrig, mode):
     # the writer goes first and the later readers are then granted together
     w.wait()
     assert w.err == 0
-    wpos = max(i for i, e in enumerate(r.core_gate.log) if e[0] == W) if mode == CacheMode.WT else None
+    wpos = None
+    if mode == CacheMode.WT:
+        wpos = max(i for i, e in enumerate(r.core_gate.log) if e[0] == W)
     # wb: the writer left the line dirty, so the later misses clean it first and
     # take it exclusive one at a time; only wt grants them together
     held2 = r.wait_core_held(3 if mode == CacheMode.WT else 1, lambda a, n: a >= base + 24 * KiB)
@@ -913,6 +922,7 @@ def test_hit_vs_failing_backfill_of_overlapping_miss(mkrig, mode, when):
         r.cache_gate.release(wa, error=True)
         a.wait()
         # A's purge runs on the queue: wait until the sectors are gone
+
         def purged():
             lc = r.cline(12)
             return lc < 0 or not any(line_bits(r.cache, lc)[0][16:48])
@@ -924,7 +934,8 @@ def test_hit_vs_failing_backfill_of_overlapping_miss(mkrig, mode, when):
     h.wait()
     r.cache_gate.stop_holding()
     r.settle()
-    r.expect(a); r.expect(b)
+    r.expect(a)
+    r.expect(b)
     if when != "after_purge":
         assert not h_holder["in_window"], "H completed while A held the line"
         assert not h_holder["cache_read_in_window"], "H read the cache while A held the line"
@@ -955,7 +966,8 @@ def test_discard_waits_behind_shared_miss(mkrig, mode):
     for h in held:
         r.core_gate.release(h)
     assert ev.wait(15), "discard never completed (deadlock behind the shared miss?)"
-    m1.wait(); m2.wait()
+    m1.wait()
+    m2.wait()
     assert io.derr == 0
     r.shadow[base:base + LINE] = bytes(LINE)    # the core discard zeroes the line
     r.settle()
@@ -978,7 +990,9 @@ def test_writer_behind_two_failed_misses(mkrig, mode):
     r.core_gate.stop_holding()
     for h in held:
         r.core_gate.release(h, error=True)
-    m1.wait(); m2.wait(); w.wait()
+    m1.wait()
+    m2.wait()
+    w.wait()
     r.settle()
     assert m1.err != 0 and m2.err != 0 and w.err == 0
     lc = r.cline(16)
@@ -1057,7 +1071,7 @@ def partial_line(r, line, full):
     """
     if full:
         fill_cache(r, 128)
-        line = next(l for l in range(128) if r.cline(l) < 0)
+        line = next(ln for ln in range(128) if r.cline(ln) < 0)
     base = line * LINE
     r.expect(r.read(base + 16 * KiB, 8 * KiB).wait())
     r.settle()
@@ -1089,7 +1103,8 @@ def test_hit_during_shared_miss_waits(mkrig, mode, full):
     time.sleep(0.1)
     assert not h.done and cache_reads(r) == 0, "H read the cache while M held the line"
     r.drain()
-    r.expect(m); r.expect(h)
+    r.expect(m)
+    r.expect(h)
     r.check()
 
 
@@ -1108,9 +1123,11 @@ def test_shared_miss_waits_for_hit(mkrig, mode, full):
     assert r.core_reads() == 0 and not m.done, "M went ahead of the hit holding the line"
     r.cache_gate.stop_holding()
     r.cache_gate.release(hh)
-    h.wait(); m.wait()
+    h.wait()
+    m.wait()
     r.settle()
-    r.expect(h); r.expect(m)
+    r.expect(h)
+    r.expect(m)
     c = r.counters()
     assert c["locked"] >= 1 and c["restarted"] == 0, c
     r.check()
@@ -1213,9 +1230,11 @@ def test_queued_miss_turned_full_hit_restarts(mkrig, mode):
     assert c1["locked"] == c0["locked"] + 1, (c0, c1)
     r.cache_gate.stop_holding()
     r.cache_gate.release(hx)
-    x.wait(); m.wait()
+    x.wait()
+    m.wait()
     r.settle()
-    r.expect(x); r.expect(m)
+    r.expect(x)
+    r.expect(m)
     c = r.counters()
     assert c["restarted"] == c0["restarted"] + 1, (c0, c)
     assert r.core_reads() == 0, "M read the core though X made it a hit"
@@ -1233,7 +1252,8 @@ def test_hit_vs_failing_partial_hit_backfill_core_error(mkrig, mode):
     r.wait_lock_waiting(1)
     r.core_gate.stop_holding()
     r.core_gate.release(hm, error=True)
-    m.wait(); h.wait()
+    m.wait()
+    h.wait()
     r.settle()
     assert m.err != 0
     r.expect(h)
@@ -1269,11 +1289,13 @@ def test_hits_wait_for_all_miss_holders(mkrig, mode, fail):
     r.queue.settle()
     issue()
     r.cache_gate.release(bad, error=True, between=issue)
-    a.wait(); b.wait()
+    a.wait()
+    b.wait()
     for q in hits:
         q.wait()
     r.drain()
-    r.expect(a); r.expect(b)
+    r.expect(a)
+    r.expect(b)
     for q in hits:
         r.expect(q)
     r.check(leak_lines_ok=True)
@@ -1370,7 +1392,8 @@ def test_shared_miss_restarts_on_repart(mkrig, mode):
     m.wait()
     r.settle()
     assert w.err == 0
-    r.expect(h); r.expect(m)
+    r.expect(h)
+    r.expect(m)
     assert r.cache.get_partition_info(1)["_curr_size"] == 0, "line left in class 1"
     r.check()
 
@@ -1423,7 +1446,8 @@ def test_backfill_without_buffer_keeps_co_holder_sectors(mkrig, mode, order):
         b.wait()
     r.cache_gate.stop_holding()
     r.settle()
-    r.expect(a); r.expect(b)
+    r.expect(a)
+    r.expect(b)
     assert r.cache_data_writes() == 1, "A issued a cache write without a buffer"
     lc = r.cline(L)
     assert lc >= 0
@@ -1497,7 +1521,8 @@ def test_failed_wide_backfill_over_hit_line(mkrig, mode, layout, x_released):
     x.wait()
     r.cache_gate.stop_holding()
     r.settle()
-    r.expect(m); r.expect(x)
+    r.expect(m)
+    r.expect(x)
     c = r.counters()
     assert c["gen_skipped"] == (1 if x_released == "before_failure" else 0), c
     # the scribbled lines are not valid garbage: a read returns the core's data
@@ -1604,7 +1629,8 @@ def test_wb_dirty_neighbour_goes_exclusive(mkrig):
     r.drain()
     # misses spanning the dirty neighbour are exclusive: one core read at a time
     r.core_gate.reset_log()
-    r.core_gate.hold_when(lambda rw, a, n: True)            # also the cleaning write: the line stays dirty
+    # also the cleaning write: the line stays dirty
+    r.core_gate.hold_when(lambda rw, a, n: True)
     c1 = r.counters()
     span = [r.read(b0 + 40 * KiB + k * 8 * KiB, LINE) for k in range(2)]
     r.core_gate.wait_held(1)
@@ -1817,7 +1843,8 @@ def test_multi_line_overlap_stress(mkrig, mode, seed):
                     win + SPAN - a)
             if free(a, n):
                 taken.append((a, n))
-                batch_reqs.append(r.write(a, pattern(rnd.randrange(1, 1 << 20), a // SEC, n // SEC)))
+                batch_reqs.append(
+                    r.write(a, pattern(rnd.randrange(1, 1 << 20), a // SEC, n // SEC)))
         for _ in range(rnd.randrange(6, 12)):
             a = win + rnd.randrange(0, SPAN // (4 * KiB)) * 4 * KiB
             n = min(rnd.choice([8 * KiB, 40 * KiB, LINE + 8 * KiB, 2 * LINE + 8 * KiB, 3 * LINE]),
@@ -1903,17 +1930,19 @@ def test_evicted_leftover_line_occupancy(mkrig, mode):
     pre_skew = occ - sc["mapped_valid"] * (LINE // 4096)
     has_leftover = r.cline(LEFT) >= 0 and sc["mapped_invalid"] == 1
     # evict: read twice the cache size of other core lines
-    for l in range(100, 100 + 2 * nl):
-        r.expect(r.read(l * LINE, LINE).wait())
+    for ln in range(100, 100 + 2 * nl):
+        r.expect(r.read(ln * LINE, LINE).wait())
     r.settle()
     sc = scan_lines(r.cache, r.core)
     occ = occupancy_blocks(r)
-    print("leftover present before eviction: %s; after: leftover mapped %s %r occupancy %d blocks (expected %d)" % (
-        has_leftover, r.cline(LEFT) >= 0, sc, occ, sc["mapped_valid"] * (LINE // 4096)))
+    print("leftover present before eviction: %s; after: leftover mapped %s %r "
+          "occupancy %d blocks (expected %d)" % (
+              has_leftover, r.cline(LEFT) >= 0, sc, occ, sc["mapped_valid"] * (LINE // 4096)))
     assert r.cline(LEFT) < 0, "leftover line was not evicted"
     print("skew before eviction: %d blocks" % pre_skew)
     assert occ == sc["mapped_valid"] * (LINE // 4096), \
-        "occupancy %d blocks != %d mapped lines after evicting the leftover line" % (occ, sc["mapped_valid"])
+        "occupancy %d blocks != %d mapped lines after evicting the leftover line" % (
+            occ, sc["mapped_valid"])
     r.check()
 
 
@@ -1970,8 +1999,8 @@ def test_evicted_never_valid_line_occupancy(mkrig, mode, fail):
     assert left, "scenario did not leave the never-valid line mapped: %r" % sc
     assert occupancy_blocks(r) == sc["mapped_valid"] * (LINE // 4096)
     r.core.set_seq_cut_off_policy(SeqCutOffPolicy.NEVER)
-    for l in range(100, 100 + 2 * nl):
-        r.expect(r.read(l * LINE, LINE).wait())
+    for ln in range(100, 100 + 2 * nl):
+        r.expect(r.read(ln * LINE, LINE).wait())
     r.settle()
     sc = scan_lines(r.cache, r.core)
     occ = occupancy_blocks(r)
@@ -1979,5 +2008,6 @@ def test_evicted_never_valid_line_occupancy(mkrig, mode, fail):
         r.cline(NEW) >= 0, sc, occ, sc["mapped_valid"] * (LINE // 4096)))
     assert r.cline(NEW) < 0, "never-valid line was not evicted"
     assert occ == sc["mapped_valid"] * (LINE // 4096), \
-        "occupancy %d blocks != %d mapped lines after evicting the never-valid line" % (occ, sc["mapped_valid"])
+        "occupancy %d blocks != %d mapped lines after evicting the never-valid line" % (
+            occ, sc["mapped_valid"])
     r.check()

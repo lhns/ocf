@@ -73,7 +73,8 @@ static void _ocf_backfill_complete(struct ocf_request *req, int error)
 		ocf_core_stats_cache_error_update(req->core, OCF_WRITE);
 		inc_fallback_pt_error_counter(req->cache);
 		/* A cache write was issued: concurrent shared misses on the
-		 * same sectors must not set them valid */
+		 * same sectors must not set them valid
+		 */
 		if (written)
 			env_atomic_inc(&cache->backfill_err_gen);
 	}
@@ -110,9 +111,12 @@ static int _ocf_backfill_do(struct ocf_request *req)
 	uint64_t seek, skip;
 	uint32_t i;
 
-	/* Before any cache write: see ocf_engine_shared_miss_update_metadata() */
+	/* Before any cache write:
+	 * see ocf_engine_shared_miss_update_metadata()
+	 */
 	if (req->shared_miss)
-		req->backfill_err_gen = env_atomic_read(&cache->backfill_err_gen);
+		req->backfill_err_gen =
+				env_atomic_read(&cache->backfill_err_gen);
 
 	req->data = req->cp_data;
 	if (unlikely(req->data == NULL)) {

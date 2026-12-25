@@ -81,12 +81,14 @@ static void _ocf_write_wt_req_complete(struct ocf_request *req)
 				!req->error) {
 			/* Dirty sectors of the request are kept (see below),
 			 * but their cache copy may be torn now, so the write
-			 * must not be acknowledged. */
+			 * must not be acknowledged.
+			 */
 			req->error = -OCF_ERR_IO;
 		}
 		req->complete(req, req->error);
 		/* Dirty sectors hold the only durable copy of the data
-		 * written earlier, so they must not be purged. */
+		 * written earlier, so they must not be purged.
+		 */
 		ocf_engine_invalidate(req);
 		return;
 	}
@@ -152,7 +154,8 @@ static int _ocf_write_wt_do(struct ocf_request *req)
 	ENV_BUG_ON(req->info.flush_metadata);
 
 	/* dirty_any counts lines with a dirty sector anywhere; a cache error
-	 * fails the write only if the request overwrote a dirty sector */
+	 * fails the write only if the request overwrote a dirty sector
+	 */
 	req->info.dirty_range = _ocf_write_wt_range_dirty(req);
 
 	/* Submit IO */

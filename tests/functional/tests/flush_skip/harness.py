@@ -181,7 +181,7 @@ class Harness:
                 lines.append((op.ack_t, "ack   %s blk %d+%d err=%d"
                               % (op.kind, op.blk, op.nblk, op.error)))
         lines += self.events
-        text = "\n".join("%4d %s" % l for l in sorted(lines, key=lambda x: x[0]))
+        text = "\n".join("%4d %s" % ln for ln in sorted(lines, key=lambda x: x[0]))
         return text + "\n" + "\n".join(self.drive.trace if self.drive else
                                         getattr(self, "drive_trace", []))
 
